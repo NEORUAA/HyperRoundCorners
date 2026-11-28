@@ -1,0 +1,8 @@
+Kyant/Shapes
+Copyright 2026 Kyant
+Apache License 2.0 (Kyant-Shapes-Apache-2.0.txt)
+https://www.apache.org/licenses/LICENSE-2.0
+https://github.com/Kyant0/Shapes/tree/032af02e0ee88bd050d77997f25dd8adc2c49e1d
+
+The continuous-curvature corner builder was ported to C++ and adapted to
+translated bounds and elliptical corner radii.

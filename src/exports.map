@@ -1,0 +1,7 @@
+{
+    global:
+        zygisk_module_entry;
+        zn_module;
+    local:
+        *;
+};

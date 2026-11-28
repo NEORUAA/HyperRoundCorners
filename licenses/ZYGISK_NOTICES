@@ -1,0 +1,21 @@
+Magisk public Zygisk API v4 (zygisk.hpp)
+Copyright 2022-2023 John "topjohnwu" Wu
+https://github.com/topjohnwu/zygisk-module-sample/blob/7bb941ac8edfcffd1d23761e401c45ca95409dc1/module/jni/zygisk.hpp
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+Zygisk Next v1.5.3 public ABI reference
+https://github.com/Dr-TSNG/ZygiskNext/blob/cddf38d5b1501d0cbf08393767afed09ac478b14/zygisk_next_api.h
+
+Dobby (JingMatrix fork)
+Apache License 2.0 (Dobby-Apache-2.0.txt)
+https://github.com/JingMatrix/Dobby/tree/05a09ac6807a6bb1726350e40ea4b127c1c79809

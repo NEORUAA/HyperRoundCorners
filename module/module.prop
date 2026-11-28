@@ -1,0 +1,7 @@
+id=hyperroundcorners
+name=Hyper Round Corners
+version=v0.3.1
+versionCode=14
+author=Neoruaa
+description=G2 continuous HWUI corners, smooth capsules, MiGlass normals, and Bloom for HyperOS
+updateJson=https://raw.githubusercontent.com/NEORUAA/HyperRoundCorners/main/update.json

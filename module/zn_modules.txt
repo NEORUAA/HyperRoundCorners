@@ -1,0 +1,1 @@
+path=/system_ext/bin/hyos_spawner zygisk/arm64-v8a.so
