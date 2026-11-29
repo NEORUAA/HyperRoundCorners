@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace hyperround {
@@ -17,18 +19,28 @@ enum class HwuiFunction : std::uint8_t {
 };
 
 constexpr auto kHwuiFunctionCount = static_cast<unsigned>(HwuiFunction::Count);
+constexpr std::size_t kHwuiBuildIdSize = 16;
 
 struct HwuiProfile {
     std::array<std::uintptr_t, kHwuiFunctionCount> code{};
+    std::array<std::uint32_t, kHwuiFunctionCount> sizes{};
     std::string_view bloomShader;
     std::string_view match;
+    bool glassHasOffscreen = true;
+    bool glassCacheTunable = false;
 
     template<typename T = void*>
     T get(HwuiFunction function) const {
         return reinterpret_cast<T>(code[static_cast<unsigned>(function)]);
     }
+
+    std::uint32_t size(HwuiFunction function) const {
+        return sizes[static_cast<unsigned>(function)];
+    }
 };
 
-HwuiProfile resolveHwuiProfile();
+HwuiProfile resolveHwuiProfile(std::string_view cachedProfile = {});
+std::string buildHwuiProfileCache(const char* libraryPath);
+bool hwuiCacheMatchesFile(const char* libraryPath, std::string_view cachedProfile);
 
 } // namespace hyperround

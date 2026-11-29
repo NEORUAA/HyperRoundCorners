@@ -6,3 +6,10 @@ https://github.com/Kyant0/Shapes/tree/032af02e0ee88bd050d77997f25dd8adc2c49e1d
 
 The continuous-curvature corner builder was ported to C++ and adapted to
 translated bounds and elliptical corner radii.
+
+XZ Embedded
+Copyright (C) The XZ Embedded authors and contributors
+BSD Zero Clause License / 0BSD (XZ-Embedded-0BSD.txt)
+https://github.com/tukaani-project/xz-embedded/tree/52f2742ffcc8e19ad8fed94c03b8b16337b28bd0
+
+Used to decompress ELF .gnu_debugdata (MiniDebugInfo) symbol tables in libhwui.so.

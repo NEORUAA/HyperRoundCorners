@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 #ifdef __ANDROID__
 #include <android/trace.h>
 #endif
@@ -17,7 +19,7 @@ enum class InstallResult {
     Installed,
 };
 
-InstallResult installHwuiHooks(const HookBackend& backend);
+InstallResult installHwuiHooks(const HookBackend& backend, std::string_view profileCache = {});
 bool hwuiDiagnosticsEnabled();
 
 class HwuiTraceSection {

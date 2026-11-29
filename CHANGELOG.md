@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.2 (15)
+
+- **全 HyperOS 4 通用适配**：改用 `.dynsym` + `.gnu_debugdata`（内置 `xz-embedded` 解压）+ 指令级结构 ABI 校验，通杀不同机型、编译器选项（PAC / BTI / 栈保护）与 11/12 参数 `MiGlassFilter::drawImage` 重载；保留重定位感知指令指纹作为剥离固件兜底。
+- **Build-ID 预缓存快路径**：新增 `hwui-cache` 助手，在安装与 `post-fs-data` 阶段预生成并按 Build ID 校验 `hwui-profile.cache`，OTA 后自动刷新，保持应用冷启动 `< 0.05 ms` 定位开销。
+- **KernelSU WebUI 应用范围管理**：新增采用 Glasmio Demo 组件样式的 WebUI，支持黑/白名单独立编辑、搜索与勾选应用、已选置顶、会话列表缓存、白名单预设规则命中标注以及导入导出配置。新安装默认启用白名单并预选系统应用、`com.xiaomi.*` 与 `com.miui.*`。
+- **首启与 HyOS 兜底增强**：首次启动在 Zygote 前从 PackageManager 持久化数据补齐系统包快照；HyOS 模块目录推导失败时自动回退标准模块路径并保留 `se_info` 系统分区兜底判断。
+
 ## v0.3.1 (14)
 
 - **MiGlass 法线图全面 GPU 化**：使用进程级单份 GPU `SkRuntimeEffect` 直接对三段三次 Bézier 做 4 步保护型 Newton 投影与解析光学深度斜率渲染至 `RGBA_F16`，消除 RenderThread CPU 软光栅、`writePixels` 拷贝与帧中强制 Vulkan Flush。

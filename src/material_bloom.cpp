@@ -1,5 +1,6 @@
 #include "material_bloom.h"
 
+#include "bloom_shader_anchors.h"
 #include "continuous_shape.h"
 
 #include <android/log.h>
@@ -243,41 +244,11 @@ float3 hrBloomLightNormal(float3 edge, float radius) {
 }
 )";
 
-constexpr std::string_view kStockMaskTexDecl = "        uniform shader maskTex; //圆角mask\n";
-constexpr std::string_view kStockInterpDecls =
-    "        uniform float useInterpCorner;\n"
-    "        uniform vec4 ltInterpParams;\n"
-    "        uniform vec4 rtInterpParams;\n"
-    "        uniform vec4 lbInterpParams;\n"
-    "        uniform vec4 rbInterpParams;\n";
-constexpr std::string_view kStockGetMaskAlpha =
-    "        half getMaskAlpha(vec2 xy, float radius, vec4 params) {\n"
-    "            vec2 uv = 512.0 * mix(vec2(useInterpCorner * (1.0 - params[0])), vec2(1.0), (xy / radius)) + params[1];\n"
-    "            vec4 mask = maskTex.eval(uv);\n"
-    "            float isSmooth = step(0.5, useInterpCorner);\n"
-    "            float maskAlpha = mix(mask.g, mask.r, isSmooth);\n"
-    "            return mix(maskAlpha, clamp((maskAlpha - params[2]) / (params[3] - params[2] + 0.0001), 0.0, 1.0),\n"
-    "                       useInterpCorner);\n"
-    "        }\n";
-constexpr std::string_view kStockMaskBlock =
-    "            if(uIsSmooth == 1){\n"
-    "                vec4 interpParams = fragcoord.y < uHalfView.y ?\n"
-    "                        (fragcoord.x < uHalfView.x ? ltInterpParams : rtInterpParams) :\n"
-    "                        (fragcoord.x < uHalfView.x ? lbInterpParams : rbInterpParams);\n"
-    "                float outRadius = originRadius * 1.52866;\n"
-    "\n"
-    "                outMask = getMaskAlpha(uHalfView - xy, outRadius, interpParams);\n"
-    "                half inMask = getMaskAlpha(inLeftRect - xy, max(outRadius - uStrokeWidth, 0.0), interpParams);\n"
-    "\n"
-    "                if (any(greaterThan(xy, inLeftRect))) {\n"
-    "                    inMask = 0.0;\n"
-    "                }\n"
-    "                strokeAlpha = outMask - inMask;\n"
-    "            }else{\n"
-    "                float sdf = roundedBoxSDF(xy, uHalfView, originRadius);\n"
-    "                outMask = smoothstep(0.0, -1.0, sdf);\n"
-    "                strokeAlpha = smoothstep(-uStrokeWidth, -uStrokeWidth + 1.0, sdf);\n"
-    "            }";
+using hyperround::kStockMaskTexDecl;
+using hyperround::kStockInterpDecls;
+using hyperround::kStockGetMaskAlpha;
+using hyperround::kStockMaskBlock;
+using hyperround::kStockNormalLines;
 constexpr std::string_view kNewMaskBlock = R"(            float3 hrEdge = float3(0.0);
             float hrRadius = min(originRadius, min(uHalfView.x, uHalfView.y));
             bool hrContinuous = hrRadius > 0.0;
@@ -291,9 +262,6 @@ constexpr std::string_view kNewMaskBlock = R"(            float3 hrEdge = float3
                 outMask = smoothstep(0.0, -1.0, sdf);
                 strokeAlpha = smoothstep(-uStrokeWidth, -uStrokeWidth + 1.0, sdf);
             })";
-constexpr std::string_view kStockNormalLines =
-    "            float sdf = roundedBoxSDF(xy, uHalfView, originRadius);\n"
-    "            vec3 n = getNormal(fragcoord, sdf, R);";
 constexpr std::string_view kNewNormalLines =
     "            vec3 n = hrContinuous ? hrBloomLightNormal(hrEdge, uInnerBlurRadius) :\n"
     "                getNormal(fragcoord, roundedBoxSDF(xy, uHalfView, originRadius), R);";
@@ -558,7 +526,7 @@ hyperround::InstallResult hyperround::installMaterialBloomHook(const HookBackend
     makeShaderEffect = profile.get<MakeShaderEffect>(HwuiFunction::ShaderCreate);
     destroyEffectResult = profile.get<DestroyEffectResult>(HwuiFunction::ShaderDestroy);
     if (!filter || !makeString || !destroyString || !makeShaderEffect || !destroyEffectResult ||
-        profile.bloomShader.empty() || readValue<std::uint64_t>(filter) != 0x6db63befd503233f) {
+        profile.size(HwuiFunction::BloomDraw) < 16U || profile.bloomShader.empty()) {
         return InstallResult::Skipped;
     }
     stockShader = profile.bloomShader;

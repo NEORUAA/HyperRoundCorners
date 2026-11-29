@@ -40,7 +40,7 @@ build_dir="$repo_dir/build"
     "-DCMAKE_TOOLCHAIN_FILE=$ndk_dir/build/cmake/android.toolchain.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-35 -DANDROID_STL=c++_static >&2
-"$cmake_exe" --build "$build_dir/cmake" --target hyperroundcorners >&2
+"$cmake_exe" --build "$build_dir/cmake" --target hyperroundcorners system_packages hwui_cache >&2
 
 staging_dir=$(mktemp -d "$build_dir/package.XXXXXX")
 trap 'rm -rf -- "$staging_dir"' EXIT
@@ -51,7 +51,8 @@ module_version=$(sed -n 's/^version=//p' "$repo_dir/module/module.prop")
 archive_name="HyperRoundCorners-$module_version.zip"
 (
     cd "$staging_dir/module"
-    zip -q -X -r "$staging_dir/$archive_name" module.prop customize.sh zn_modules.txt skip_mount zygisk licenses
+    zip -q -X -r "$staging_dir/$archive_name" \
+        module.prop customize.sh post-fs-data.sh service.sh system-packages hwui-cache zn_modules.txt skip_mount zygisk webroot licenses
 )
 mv -f -- "$staging_dir/$archive_name" "$build_dir/$archive_name"
 printf '%s\n' "$build_dir/$archive_name"

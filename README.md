@@ -32,9 +32,11 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 3. **路径与曲率缓存**：
    - `PathCache` 采用 64 项（16 组 × 4 路）组相联哈希 LRU，避免多卡片界面反复构造 `isVolatile` 路径；
    - `CornerBuilder` 内置 16 项缩放不变 `(horizontal, vertical)` 缓存，在等比缩放动画中跳过三次/四次方程重复求解。
-4. **多构建安全定位与自动回退**：
-   - 已知构建通过 `libhwui.so` ELF Build ID + 完整函数指令指纹直达定位；
-   - 其他同代构建在加载时自动扫描唯一指令签名并校验调用链关系，任一子功能依赖校验未通过时自动安全回退系统原生实现。
+4. **全 HyperOS 4 通用定位、Build-ID 缓存与结构级安全回退**：
+   - **开机预缓存（`< 0.05 ms`）**：安装及开机 `post-fs-data` 阶段由 `hwui-cache` 解析当前系统 `/system/lib64/libhwui.so` 并生成 312 字节 Build-ID 缓存，应用冷启动零解压开销，OTA 升级后自动增量刷新；
+   - **通用 MiniDebugInfo 符号解析**：内置 `xz-embedded` 解析 `libhwui.so` 的 `.dynsym` 与 `.gnu_debugdata`，无需维护机型偏移表即可直接适配不同芯片/编译选项（PAC / BTI / 栈保护）及 11/12 参数版 `MiGlassFilter::drawImage`；
+   - **指令级结构 ABI 校验（Fail-Closed）**：按功能分组校验 `SmoothCorner`、`Outline`、`MiGlassFilterParam`、`MiGlassNormalImageLRUCache`、`BloomStrokeParam` 的关键结构体偏移、调用边及 Bloom SkSL 锚点，任意不匹配功能均独立回退系统原生渲染；
+   - **剥离固件兜底**：无 `.gnu_debugdata` 时保留已知布局与重定位感知指令指纹扫描作为最后兜底。
 
 ### 实机性能参考（`bixi` / HyperOS 4 / 120Hz 控制中心连续下拉）
 
@@ -48,9 +50,7 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 ## 适用环境及系统要求
 
 - **设备架构**：仅支持 `arm64-v8a`（64 位 ARM）。
-- **系统版本**：小米 HyperOS（Android 15 / 16，SDK 35+）。
-  - 已完成完整指纹验证的构建：`bixi` (`OS4.0.4.0.XOHCNXM`)、`pandora` (`OS4.0.8.0.XBLCNXM`)。
-  - 其他同代 HyperOS 构建会通过唯一指令签名自动适配；如系统升级导致部分函数签名变动，受影响的子路径会自动回退系统原生渲染，不会阻塞开机或应用运行。
+- **系统版本**：小米 HyperOS 4（SDK 35+）。已实测全 33/33 位点覆盖 `bixi` (`OS4.0.4.0.XOHCNXM`)、`pandora` (`OS4.0.8.0.XBLCNXM`)、`annibale` (`OS4.0.7.0.XPKCNXM`) 及 BTI + 栈保护 + 11 参数 MiGlass 的 OS4 固件，通过通用符号与结构 ABI 校验适配各机型与 OTA 更新。
 - **Root 与注入框架**：
   - **KernelSU / Magisk**（支持 Zygisk 模块）
   - **Zygisk Next 1.5.3 及以上**（提供 Zygisk API v4 与 HyOS Runtime API 以覆盖小米原生 `hyos_spawner` 进程）
@@ -59,9 +59,20 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 ## 安装与在线更新
 
 1. 前往 [Releases](https://github.com/NEORUAA/HyperRoundCorners/releases) 下载最新的 `HyperRoundCorners-v*.zip`。
-2. 在 **KernelSU** 或 **Magisk** 管理器中刷入 ZIP 模块，完成后重启设备即可全局生效。
+2. 在 **KernelSU** 或 **Magisk** 管理器中刷入 ZIP 模块，完成后重启设备即可按应用范围生效。
 3. **检查更新**：模块内置 `updateJson` 指向本仓库 [`update.json`](update.json)，后续发布新版本后可直接在 KernelSU / Magisk 管理器的模块列表中点击检查与一键更新。
 4. **恢复原生**：在管理器中禁用或卸载模块并重启设备即可完全还原。
+
+### 应用范围
+
+在 KernelSU 管理器打开 **Hyper Round Corners → WebUI**，按需切换黑名单或白名单。用应用名或包名搜索并勾选应用，也可以手填包名。两份名单各自保存，应用选择器会缓存当前会话的已安装应用列表，将已选与导入的未安装条目置顶显示，并在白名单模式下标注已被预设规则覆盖的应用。
+
+- **白名单**是新安装的默认模式，预选全部系统应用、`com.xiaomi.*` 和 `com.miui.*`。系统应用按 Android 包管理器的分类判断。三条规则可独立关闭，也可手动加入应用。
+- **黑名单**中的应用使用原生 HWUI，其余应用启用模块。
+
+可导入或导出包含模式、预设规则和两份名单的配置。导入后先预览，点击保存才应用。
+
+保存后重新打开应用，标准 Zygisk 进程会读取新设置。重启设备可同时应用到 HyOS 进程。模块更新时保留设置。没有 WebUI 的管理器可编辑 `/data/adb/modules/hyperroundcorners/scope.conf`，使用 `mode=exclude` 或 `mode=include` 选择模式，`rules=system,xiaomi,miui` 选择规则，再用 `exclude=包名` 或 `include=包名` 逐行设置。
 
 ## 从源码构建
 
@@ -71,7 +82,15 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 ./build.sh
 ```
 
-构建产物输出至 `build/HyperRoundCorners-v*.zip`。如需为新的 HyperOS `libhwui.so` 构建生成直达指纹表，可参考 [`tools/generate_hwui_profiles.py`](tools/generate_hwui_profiles.py)。
+构建产物输出至 `build/HyperRoundCorners-v*.zip`。可在 macOS 或 Linux 上用同一套运行时匹配逻辑验证任意数量的固件 `libhwui.so`：
+
+```sh
+cc -O2 -I src/xz -c src/xz/xz_crc32.c src/xz/xz_crc64.c src/xz/xz_dec_stream.c src/xz/xz_dec_lzma2.c src/xz/xz_dec_bcj.c
+c++ -std=c++20 -O2 -I tools/elf_compat -I src tools/verify_hwui_profiles.cpp src/hwui_profile.cpp xz_*.o -o build/verify_hwui_profiles
+build/verify_hwui_profiles /path/to/libhwui.so
+```
+
+重新生成内置兜底指纹表需安装 Capstone 5，正常构建直接使用已生成的表。[指纹生成脚本](tools/generate_hwui_profiles.py)
 
 ## 开源致谢
 
@@ -79,6 +98,7 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 - [**Zygisk Next**](https://github.com/Dr-TSNG/ZygiskNext)：提供 Zygisk 与 HyOS Runtime API（`hyos_spawner` 进程介入能力）。
 - [**Magisk / Zygisk API v4**](https://github.com/topjohnwu/zygisk-module-sample)：`zygisk.hpp` 公共接口定义。
 - [**Dobby (JingMatrix fork)**](https://github.com/JingMatrix/Dobby)（Apache-2.0）：ARM64 inline hook 实现。
+- [**XZ Embedded**](https://github.com/tukaani-project/xz-embedded)（0BSD / Public Domain）：用于解压 `libhwui.so` 的 `.gnu_debugdata`（MiniDebugInfo）符号表。
 - [**wxxsfxyzm**](https://github.com/wxxsfxyzm?tab=repositories)：HyperOS 原生渲染管线与 Zygisk Next 模块化介入思路参考。
 
 完整第三方声明与许可证文本见 [`licenses/`](licenses/) 目录，并随模块 ZIP 打包分发。

@@ -23,6 +23,15 @@ target_compile_options(dobby_static PRIVATE
 set(src_dir "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set(exports "${src_dir}/exports.map")
 
+add_library(xz_embedded STATIC
+    "${src_dir}/xz/xz_crc32.c"
+    "${src_dir}/xz/xz_crc64.c"
+    "${src_dir}/xz/xz_dec_stream.c"
+    "${src_dir}/xz/xz_dec_lzma2.c"
+    "${src_dir}/xz/xz_dec_bcj.c")
+target_include_directories(xz_embedded PUBLIC "${src_dir}/xz")
+target_compile_options(xz_embedded PRIVATE -fvisibility=hidden -mbranch-protection=standard)
+
 add_library(hyperroundcorners SHARED
     "${src_dir}/entry.cpp"
     "${src_dir}/hwui_hooks.cpp"
@@ -42,18 +51,40 @@ target_compile_options(hyperroundcorners PRIVATE
 target_link_options(hyperroundcorners PRIVATE
     "LINKER:--exclude-libs,ALL"
     "LINKER:--version-script,${exports}")
-target_link_libraries(hyperroundcorners PRIVATE dobby_static android log dl)
+target_link_libraries(hyperroundcorners PRIVATE dobby_static xz_embedded android log dl)
+
+add_executable(system_packages "${src_dir}/system_packages.cpp")
+target_compile_features(system_packages PRIVATE cxx_std_20)
+target_compile_options(system_packages PRIVATE -Wall -Wextra -Werror -mbranch-protection=standard)
+set_target_properties(system_packages PROPERTIES OUTPUT_NAME "system-packages")
+
+add_executable(hwui_cache
+    "${src_dir}/hwui_cache.cpp"
+    "${src_dir}/hwui_profile.cpp")
+target_compile_definitions(hwui_cache PRIVATE HRC_OFFLINE_CACHE_ONLY)
+target_include_directories(hwui_cache PRIVATE "${src_dir}")
+target_compile_features(hwui_cache PRIVATE cxx_std_20)
+target_compile_options(hwui_cache PRIVATE
+    -Wall -Wextra -Werror -fvisibility=hidden -fvisibility-inlines-hidden
+    -mbranch-protection=standard)
+target_link_libraries(hwui_cache PRIVATE xz_embedded)
+set_target_properties(hwui_cache PROPERTIES OUTPUT_NAME "hwui-cache")
 
 install(TARGETS hyperroundcorners LIBRARY DESTINATION zygisk)
+install(TARGETS system_packages hwui_cache RUNTIME DESTINATION .)
 install(FILES
     module/module.prop
     module/customize.sh
+    module/post-fs-data.sh
+    module/service.sh
     module/zn_modules.txt
     module/skip_mount
     DESTINATION .)
+install(DIRECTORY module/webroot DESTINATION .)
 install(FILES
     licenses/THIRD_PARTY_NOTICES
     licenses/Kyant-Shapes-Apache-2.0.txt
+    licenses/XZ-Embedded-0BSD.txt
     licenses/ZYGISK_NOTICES
     DESTINATION licenses)
 install(FILES "${dobby_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME Dobby-Apache-2.0.txt)

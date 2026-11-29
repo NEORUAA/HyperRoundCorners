@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate HWUI profiles from the two reviewed little-endian ARM64 ELF builds."""
+"""Generate HWUI profiles for the reviewed ARM64 ELF builds (requires Capstone 5)."""
 
 import argparse
 from collections import Counter
@@ -39,9 +39,81 @@ def sections(data):
 def content(data, header):
     return data[header[4]:header[4] + header[5]]
 
-def fingerprint(data, instructions=False):
+def data_segments(data):
+    offset = struct.unpack_from("<Q", data, 32)[0]
+    stride, count = struct.unpack_from("<HH", data, 54)
+    segments = []
+    for index in range(count):
+        kind, flags, _, address, _, _, size, _ = struct.unpack_from("<IIQQQQQQ", data, offset + index * stride)
+        if kind == 1 and flags & 5 == 4:  # PT_LOAD with PF_R, without PF_X
+            segments.append((address, address + size, bool(flags & 2)))
+    return segments
+
+def reference_offsets(code, address, segments, disassembler):
+    from capstone import CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_RET
+    from capstone.arm64 import ARM64_OP_IMM
+
+    instructions = list(disassembler.disasm(code, address))
+    if len(instructions) != len(code) // 4:
+        raise ValueError(f"Could not decode function at {address:#x}")
+
+    targets = set()
+    for instruction in instructions:
+        if instruction.id and instruction.group(CS_GRP_BRANCH_RELATIVE):
+            operand = instruction.operands[-1]
+            if operand.type == ARM64_OP_IMM:
+                targets.add(operand.imm)
+
+    # Track page addresses only across proven straight-line register definitions.
+    # Clear provenance at a branch target, control-flow boundary, or data word.
+    pages = {}
+    references = []
+    # ADD Xd, Xn, #imm12 and unsigned-offset LDRB W, LDR W/S/X, STR W.
+    address_operands = {
+        0x91000000: 1,
+        0x39400000: 1,
+        0xb9400000: 4,
+        0xbd400000: 4,
+        0xf9400000: 8,
+        0xb9000000: 4,
+    }
+    aliases = {"fp": "x29", "lr": "x30"}
+    for instruction in instructions:
+        pc = instruction.address
+        if pc in targets:
+            pages.clear()
+        if not instruction.id:
+            pages.clear()
+            continue
+
+        word = struct.unpack("<I", instruction.bytes)[0]
+        source = (word >> 5) & 31
+        opcode = word & 0xffc00000
+        scale = address_operands.get(opcode)
+        if scale and source in pages:
+            producer, page = pages[source]
+            target = page + ((word >> 10) & 0xfff) * scale
+            for start, end, writable in segments:
+                if start <= target and target + scale <= end and (opcode != 0xb9000000 or writable):
+                    references.append((pc - address, producer - address, writable))
+                    break
+
+        for register in instruction.regs_access()[1]:
+            name = instruction.reg_name(register)
+            name = aliases.get(name, name)
+            if name.startswith(("x", "w")) and name[1:].isdigit():
+                pages.pop(int(name[1:]), None)
+
+        if word & 0x9f000000 == 0x90000000 and word & 31 != 31:
+            pages[word & 31] = (pc, instruction.operands[1].imm)
+        if any(instruction.group(group) for group in (CS_GRP_JUMP, CS_GRP_CALL, CS_GRP_RET)):
+            pages.clear()
+    return references
+
+def fingerprint(data, instructions=False, references=()):
     fnv = 0xcbf29ce484222325
     if instructions:
+        relocated = {offset for offset, _, _ in references}
         canonical = []
         for i, (word,) in enumerate(struct.iter_unpack("<I", data)):
             if word & 0x7c000000 == 0x14000000:
@@ -52,6 +124,8 @@ def fingerprint(data, instructions=False):
                     word &= 0xfc000000
             elif word & 0x1f000000 == 0x10000000:
                 word &= 0x9f00001f
+            elif 4 * i in relocated:
+                word &= ~0x003ffc00
             canonical.append(struct.pack("<I", word))
         data = b"".join(canonical)
     for byte in data:
@@ -59,6 +133,8 @@ def fingerprint(data, instructions=False):
     return fnv
 
 def layout(path, spec):
+    from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
+
     name, build_id, shader, offsets = spec
     data = path.read_bytes()
     sections_ = sections(data)
@@ -73,6 +149,10 @@ def layout(path, spec):
             sizes[address] = max(sizes.get(address, 0), size)
     text = sections_[".text"]
     instructions = memoryview(data)[text[4]:text[4]+text[5]]
+    disassembler = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    disassembler.detail = True
+    disassembler.skipdata = True
+    segments = data_segments(data)
     # Count only the short anchors considered by the resolver.
     spans = []
     anchors = set()
@@ -80,14 +160,17 @@ def layout(path, spec):
         start = address - text[3]
         extent = max(64, sizes[address])
         code = instructions[start:start + extent].tobytes()
-        if len(code) != extent or extent % 4:
+        if len(code) != extent or extent % 4 or extent > 0xffff:
             raise ValueError(f"Invalid function extent at {address:#x}")
+        refs = reference_offsets(code[:sizes[address]], address, segments, disassembler)
+        relocated = {offset for offset, _, _ in refs}
         def fixed(word):
             return word & 0x7c000000 != 0x14000000 and word & 0x1f000000 != 0x10000000
         pairs = [(i, struct.unpack_from("<Q", code, i)[0])
                  for i in range(0, min(len(code) - 7, 96), 4)
-                 if all(fixed(word) for word in struct.unpack_from("<II", code, i))]
-        spans.append((code, pairs))
+                 if i not in relocated and i + 4 not in relocated and
+                 all(fixed(word) for word in struct.unpack_from("<II", code, i))]
+        spans.append((code, pairs, refs))
         anchors.update(word for _, word in pairs)
     counts = Counter()
     words = struct.iter_unpack("<I", instructions)
@@ -98,9 +181,9 @@ def layout(path, spec):
             counts[pair] += 1
         previous = word
     recipes = []
-    for code, pairs in spans:
+    for code, pairs, refs in spans:
         anchor_at, anchor = min(pairs, key=lambda pair: (counts[pair[1]], pair[0]))
-        recipes.append((anchor_at, anchor, len(code), fingerprint(code, True)))
+        recipes.append((anchor_at, anchor, len(code), fingerprint(code, True, refs), refs))
     shader_section = sections_[".rodata"]
     shader_start = shader - shader_section[3] + shader_section[4]
     shader_bytes = data[shader_start:data.index(b"\0", shader_start)]
@@ -116,18 +199,32 @@ def main():
     shader = layouts[0][-1]
     if any(entry[-1] != shader for entry in layouts):
         raise ValueError("The reviewed Bloom shader differs between profiles")
+    reference_table = []
+    reference_ranges = {(): (0, 0)}
+    for _, _, _, _, recipes, _ in layouts:
+        for _, _, _, _, refs in recipes:
+            key = tuple(refs)
+            if key not in reference_ranges:
+                reference_ranges[key] = (len(reference_table), len(key))
+                reference_table.extend(refs)
+
     lines = ["// Generated by tools/generate_hwui_profiles.py.",
              f"constexpr size_t kBloomShaderSize = {len(shader)};",
              f"constexpr uint64_t kBloomShaderHash = 0x{fingerprint(shader):016x}ULL;",
-             "constexpr std::array kLayouts{"]
+             "constexpr std::array kDataReferences{"]
+    for offset, producer, writable in reference_table:
+        lines.append(f"    DataReference{{{offset}, {producer}, {'true' if writable else 'false'}}},")
+    lines.extend(["};", "constexpr std::array kLayouts{"])
     for name, build_id, shader_offset, offsets, recipes, _ in layouts:
         lines.append(f'    KnownLayout{{"{name}",')
         lines.append("        {" + ", ".join(f"0x{b:02x}" for b in bytes.fromhex(build_id)) + "},")
         lines.append(f"        0x{shader_offset:x},")
         lines.append("        {" + ", ".join(f"0x{a:x}" for a in offsets) + "},")
         lines.append("        {{")
-        for at, word, size, hash_ in recipes:
-            lines.append(f"            {{{at}, 0x{word:016x}ULL, {size}, 0x{hash_:016x}ULL}},")
+        for at, word, size, hash_, refs in recipes:
+            ref_start, ref_count = reference_ranges[tuple(refs)]
+            lines.append(f"            {{{at}, 0x{word:016x}ULL, {size}, 0x{hash_:016x}ULL, "
+                         f"{ref_start}, {ref_count}}},")
         lines.extend(["        }},", "    },"])
     lines.extend(["};", ""])
     args.output.write_text("\n".join(lines))

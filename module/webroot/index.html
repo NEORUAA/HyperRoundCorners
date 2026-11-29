@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>Hyper Round Corners</title>
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="app-picker.css">
+  <script src="app-picker.js" defer></script>
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Hyper Round Corners</h1>
+    <form id="settings">
+      <section aria-labelledby="scope-title">
+        <h2 class="section-title" id="scope-title">应用范围</h2>
+        <fieldset id="mode-controls" disabled>
+          <legend class="visually-hidden">工作模式</legend>
+          <div class="segments">
+            <span class="segment-thumb" aria-hidden="true"></span>
+            <label><input id="exclude-mode" class="visually-hidden" type="radio" name="mode" value="exclude" aria-describedby="mode-help">黑名单</label>
+            <label><input id="include-mode" class="visually-hidden" type="radio" name="mode" value="include" aria-describedby="mode-help" checked>白名单</label>
+          </div>
+        </fieldset>
+        <p id="mode-help" class="group-note">只有符合规则或手动选中的应用启用模块。</p>
+        <fieldset id="rule-controls" disabled>
+          <legend class="section-title">预设规则</legend>
+          <div class="group">
+            <label class="row">
+              <span>全部 HyperOS 系统应用</span>
+              <input id="rule-system" class="switch" type="checkbox" role="switch" checked>
+            </label>
+            <label class="row">
+              <span><code>com.xiaomi.*</code></span>
+              <input id="rule-xiaomi" class="switch" type="checkbox" role="switch" checked>
+            </label>
+            <label class="row">
+              <span><code>com.miui.*</code></span>
+              <input id="rule-miui" class="switch" type="checkbox" role="switch" checked>
+            </label>
+          </div>
+        </fieldset>
+        <div class="group app-group">
+          <button id="select-apps" class="row" type="button" disabled>
+            <span>选择应用</span>
+            <span class="row-tail"><small id="application-count">0 个应用</small><i class="chevron" aria-hidden="true"></i></span>
+          </button>
+          <details id="manual-editor">
+            <summary class="row">
+              <span>手动编辑包名</span>
+              <i class="chevron" aria-hidden="true"></i>
+            </summary>
+            <div class="editors">
+              <div id="exclude-panel" hidden>
+                <textarea id="exclude" rows="4" maxlength="16384" spellcheck="false" aria-label="排除的包名"
+                  autocapitalize="none" autocomplete="off" placeholder="每行一个包名" disabled></textarea>
+              </div>
+              <div id="include-panel">
+                <textarea id="include" rows="4" maxlength="16384" spellcheck="false" aria-label="启用的包名"
+                  autocapitalize="none" autocomplete="off" placeholder="每行一个包名" disabled></textarea>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+      <section aria-labelledby="backup-title">
+        <h2 class="section-title" id="backup-title">配置备份</h2>
+        <div class="group">
+          <button id="import-config" class="row" type="button" disabled>
+            <span>导入配置</span><i class="chevron" aria-hidden="true"></i>
+          </button>
+          <button id="export-config" class="row" type="button" disabled>
+            <span>导出配置</span><i class="chevron" aria-hidden="true"></i>
+          </button>
+        </div>
+      </section>
+      <div class="save-bar">
+        <p id="status" role="status" aria-live="polite"></p>
+        <button id="save" type="submit" disabled>保存</button>
+      </div>
+    </form>
+  </main>
+  <dialog id="transfer" class="sheet" aria-labelledby="transfer-title">
+    <header class="sheet-header">
+      <h2 id="transfer-title" tabindex="-1" autofocus></h2>
+      <button id="close-transfer" class="secondary close-button" type="button" aria-label="关闭"></button>
+    </header>
+    <div class="sheet-content">
+      <textarea id="transfer-content" rows="8" maxlength="16384" spellcheck="false"
+        autocapitalize="none" autocomplete="off" aria-label="配置文本"></textarea>
+      <p id="transfer-status" role="status" aria-live="polite"></p>
+      <input id="transfer-file" type="file" aria-label="选择配置文件" hidden>
+      <div class="transfer-actions">
+        <button id="choose-file" class="secondary" type="button" hidden>选择文件</button>
+        <button id="copy-config" class="secondary" type="button" hidden>复制文本</button>
+        <button id="read-config" type="button" hidden>载入编辑区</button>
+        <button id="download-config" type="button" hidden>下载文件</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

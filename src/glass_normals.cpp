@@ -158,8 +158,10 @@ struct alignas(16) NormalUniforms {
 };
 static_assert(sizeof(NormalUniforms) == 160);
 
-using DrawImage = void (*)(void*, SkCanvas*, const Rect*, const Rect*, const void*, const ImageRef*,
-                           const ImageRef*, const ImageRef*, const ImageRef*, SkPaint*, const void*, bool);
+using DrawImage12 = void (*)(void*, SkCanvas*, const Rect*, const Rect*, const void*, const ImageRef*,
+                             const ImageRef*, const ImageRef*, const ImageRef*, SkPaint*, const void*, bool);
+using DrawImage11 = void (*)(void*, SkCanvas*, const Rect*, const Rect*, const void*, const ImageRef*,
+                             const ImageRef*, const ImageRef*, const ImageRef*, SkPaint*, const void*);
 using FindNormalImage = ImageRef (*)(void*, void*, const NormalKey*);
 using DrawNormal = void (*)(void*, SkCanvas*, const NormalKey*);
 using GetImageInfo = ImageInfo (*)(const SkCanvas*);
@@ -1027,6 +1029,9 @@ void tuneNormalCacheIfVerified(void* cache) {
 }
 
 void replaceDrawNormal(void* self, SkCanvas* canvas, const NormalKey* key) {
+    if (!canvas) {
+        return;
+    }
     auto* request = activeNormalWrite;
     if (request && *key == request->key) {
         const HwuiTraceSection trace("HRC MiGlass normal upload");
@@ -1067,10 +1072,9 @@ ImageRef replaceFindNormalImage(void* self, void* context, const NormalKey* key)
     return original(self, context, key);
 }
 
-void replaceDrawImage(void* self, SkCanvas* canvas, const Rect* source, const Rect* destination,
-                      const void* extension, const ImageRef* refraction, const ImageRef* blur,
-                      const ImageRef* mask, const ImageRef* normal, SkPaint* paint,
-                      const void* material, bool offscreen) {
+template<typename CallOriginal>
+void runDrawImage(SkCanvas* canvas, const Rect* destination, const ImageRef* normal,
+                  const void* material, bool offscreen, CallOriginal callOriginal) {
     GlassGeometry geometry;
     const bool useField = glassHooksActive.load(std::memory_order_acquire) && canvas &&
                           destination && material && normal && !normal->image &&
@@ -1087,9 +1091,30 @@ void replaceDrawImage(void* self, SkCanvas* canvas, const Rect* source, const Re
                             normal && normal->image, useField);
     }
     const auto* previous = std::exchange(activeGeometry, useField ? &geometry : nullptr);
-    reinterpret_cast<DrawImage>(originalDrawImage)(self, canvas, source, destination, extension,
-                                                 refraction, blur, mask, normal, paint, material, offscreen);
+    callOriginal();
     activeGeometry = previous;
+}
+
+void replaceDrawImage12(void* self, SkCanvas* canvas, const Rect* source, const Rect* destination,
+                        const void* extension, const ImageRef* refraction, const ImageRef* blur,
+                        const ImageRef* mask, const ImageRef* normal, SkPaint* paint,
+                        const void* material, bool offscreen) {
+    runDrawImage(canvas, destination, normal, material, offscreen, [&] {
+        reinterpret_cast<DrawImage12>(originalDrawImage)(self, canvas, source, destination, extension,
+                                                         refraction, blur, mask, normal, paint,
+                                                         material, offscreen);
+    });
+}
+
+void replaceDrawImage11(void* self, SkCanvas* canvas, const Rect* source, const Rect* destination,
+                        const void* extension, const ImageRef* refraction, const ImageRef* blur,
+                        const ImageRef* mask, const ImageRef* normal, SkPaint* paint,
+                        const void* material) {
+    runDrawImage(canvas, destination, normal, material, false, [&] {
+        reinterpret_cast<DrawImage11>(originalDrawImage)(self, canvas, source, destination, extension,
+                                                         refraction, blur, mask, normal, paint,
+                                                         material);
+    });
 }
 
 } // namespace
@@ -1106,17 +1131,19 @@ InstallResult installGlassNormalHooks(const HookBackend& backend, const HwuiProf
     destroyImageInfo = profile.get<decltype(destroyImageInfo)>(HwuiFunction::DestroyImageInfo);
     releaseImage = profile.get<decltype(releaseImage)>(HwuiFunction::ReleaseImage);
     if (!drawImageTarget || !findNormalTarget || !drawNormalEntry || !imageInfo || !writePixels ||
-        !destroyImageInfo || !releaseImage) {
+        !destroyImageInfo || !releaseImage ||
+        profile.size(HwuiFunction::GlassDraw) < 16U ||
+        profile.size(HwuiFunction::GlassLookup) < 16U ||
+        profile.size(HwuiFunction::GlassNormal) < 16U) {
         return InstallResult::Skipped;
     }
-    // Leave the initial null-Canvas branch intact and hook at the PAC prologue.
-    auto* drawNormalTarget = drawNormalEntry + 4;
-    if (readValue<uint64_t>(drawImageTarget) != 0x6db63befd503233f ||
-        readValue<uint64_t>(findNormalTarget) != 0xd101c3ffd503233f ||
-        readValue<uint32_t>(drawNormalEntry) != 0xb40017c1 ||
-        readValue<uint64_t>(drawNormalTarget) != 0xd10443ffd503233f) {
+    // Skip a leading `cbz x1, ...` null-Canvas branch when present so the hook lands on the body prologue.
+    const bool skipLeadingNullCheck =
+        (readValue<uint32_t>(drawNormalEntry) & 0xff00001fU) == 0xb4000001U;
+    if (skipLeadingNullCheck && profile.size(HwuiFunction::GlassNormal) < 20U) {
         return InstallResult::Skipped;
     }
+    auto* drawNormalTarget = drawNormalEntry + (skipLeadingNullCheck ? 4 : 0);
 
     makeString = profile.get<MakeString>(HwuiFunction::StringCreate);
     destroyString = profile.get<DestroyString>(HwuiFunction::StringDestroy);
@@ -1135,11 +1162,11 @@ InstallResult installGlassNormalHooks(const HookBackend& backend, const HwuiProf
                        paintReset && paintDestroy && paintSetShader &&
                        paintSetBlendMode && canvasDrawPaint;
 
-    // Verify evictIfNeeded loads maxCount at [x19, #0x40] (self+0x50) and maxMemory at [x19, #0x48] (self+0x58).
-    auto* evict = profile.get<const std::byte*>(HwuiFunction::GlassEvict);
-    cacheTuningVerified = evict &&
-        readValue<uint32_t>(evict, 0x28) == 0xf940226aU &&
-        readValue<uint32_t>(evict, 0x38) == 0xf9402669U;
+    cacheTuningVerified = profile.glassCacheTunable;
+
+    void* drawImageReplacement = profile.glassHasOffscreen
+        ? reinterpret_cast<void*>(replaceDrawImage12)
+        : reinterpret_cast<void*>(replaceDrawImage11);
 
     struct Hook {
         void* target;
@@ -1149,7 +1176,7 @@ InstallResult installGlassNormalHooks(const HookBackend& backend, const HwuiProf
     const std::array hooks{
         Hook{drawNormalTarget, reinterpret_cast<void*>(replaceDrawNormal), &originalDrawNormal},
         Hook{findNormalTarget, reinterpret_cast<void*>(replaceFindNormalImage), &originalFindNormalImage},
-        Hook{drawImageTarget, reinterpret_cast<void*>(replaceDrawImage), &originalDrawImage},
+        Hook{drawImageTarget, drawImageReplacement, &originalDrawImage},
     };
     for (size_t i = 0; i < hooks.size(); ++i) {
         const auto& hook = hooks[i];

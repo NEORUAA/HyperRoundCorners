@@ -74,9 +74,12 @@ using DrawPath = void (*)(SkCanvas*, const SkPath*, const SkPaint*);
 using ClipPath = void (*)(SkCanvas*, const SkPath*, int, bool);
 using Save = int (*)(SkCanvas*);
 using RestoreToCount = void (*)(SkCanvas*, int);
-using DrawGlass = void (*)(void*, SkCanvas*, const hyperround::Rect*, const hyperround::Rect*,
-                           const void*, const SkImageRef*, const SkImageRef*, const SkImageRef*,
-                           const SkImageRef*, SkPaint*, const void*, bool);
+using DrawGlass12 = void (*)(void*, SkCanvas*, const hyperround::Rect*, const hyperround::Rect*,
+                             const void*, const SkImageRef*, const SkImageRef*, const SkImageRef*,
+                             const SkImageRef*, SkPaint*, const void*, bool);
+using DrawGlass11 = void (*)(void*, SkCanvas*, const hyperround::Rect*, const hyperround::Rect*,
+                             const void*, const SkImageRef*, const SkImageRef*, const SkImageRef*,
+                             const SkImageRef*, SkPaint*, const void*);
 using ClipBlurOutline = uintptr_t (*)(const void*, SkCanvas*);
 using GetOutlinePath = const SkPath* (*)(const void*);
 using IsRoundRect = bool (*)(const SkPath*, SkRRect*);
@@ -301,17 +304,11 @@ uintptr_t replaceClipBlurOutline(const void* outline, SkCanvas* canvas) {
     return 1;
 }
 
-void replaceDrawGlass(void* self, SkCanvas* canvas, const hyperround::Rect* source,
-                      const hyperround::Rect* destination, const void* extension,
-                      const SkImageRef* refraction, const SkImageRef* blur, const SkImageRef* mask,
-                      const SkImageRef* normal, SkPaint* paint, const void* material, bool offscreen) {
-    const auto draw = [&] {
-        reinterpret_cast<DrawGlass>(originalGlass)(self, canvas, source, destination, extension,
-                                                   refraction, blur, mask, normal, paint, material,
-                                                   offscreen);
-    };
+template<typename Draw>
+void drawGlassCapsule(SkCanvas* canvas, const hyperround::Rect* destination,
+                      const SkImageRef* normal, const void* material, Draw draw) {
     Outline geometry;
-    if (canvas && normal && !readValue<void*>(normal) &&
+    if (canvas && destination && material && normal && !readValue<void*>(normal) &&
         glassCapsuleOutline(*destination, material, geometry) &&
         withContinuousPath(geometry, [&](const SkPath& path) {
             const int saveCount = save(canvas);
@@ -326,6 +323,27 @@ void replaceDrawGlass(void* self, SkCanvas* canvas, const hyperround::Rect* sour
         return;
     }
     draw();
+}
+
+void replaceDrawGlass12(void* self, SkCanvas* canvas, const hyperround::Rect* source,
+                        const hyperround::Rect* destination, const void* extension,
+                        const SkImageRef* refraction, const SkImageRef* blur, const SkImageRef* mask,
+                        const SkImageRef* normal, SkPaint* paint, const void* material, bool offscreen) {
+    drawGlassCapsule(canvas, destination, normal, material, [&] {
+        reinterpret_cast<DrawGlass12>(originalGlass)(self, canvas, source, destination, extension,
+                                                     refraction, blur, mask, normal, paint, material,
+                                                     offscreen);
+    });
+}
+
+void replaceDrawGlass11(void* self, SkCanvas* canvas, const hyperround::Rect* source,
+                        const hyperround::Rect* destination, const void* extension,
+                        const SkImageRef* refraction, const SkImageRef* blur, const SkImageRef* mask,
+                        const SkImageRef* normal, SkPaint* paint, const void* material) {
+    drawGlassCapsule(canvas, destination, normal, material, [&] {
+        reinterpret_cast<DrawGlass11>(originalGlass)(self, canvas, source, destination, extension,
+                                                     refraction, blur, mask, normal, paint, material);
+    });
 }
 
 void replaceSmoothDraw(void* self, SkCanvas* canvas, SkPaint* paint, const SkRRect* rrect,
@@ -388,11 +406,12 @@ void replaceSmoothClip(void* self, SkCanvas* canvas, const SkRRect* rrect, int o
     reinterpret_cast<SmoothClip>(originalClip)(self, canvas, rrect, operation, antialias, depth);
 }
 
-hyperround::InstallResult installHooks(const hyperround::HookBackend& backend) {
+hyperround::InstallResult installHooks(const hyperround::HookBackend& backend,
+                                       std::string_view profileCache) {
     using hyperround::HwuiFunction;
     using hyperround::InstallResult;
     diagnosticsEnabled = __android_log_is_loggable(ANDROID_LOG_DEBUG, kLogTag, ANDROID_LOG_INFO);
-    const auto profile = hyperround::resolveHwuiProfile();
+    const auto profile = hyperround::resolveHwuiProfile(profileCache);
     if (profile.match.empty()) {
         return InstallResult::Skipped;
     }
@@ -410,10 +429,9 @@ hyperround::InstallResult installHooks(const hyperround::HookBackend& backend) {
     const bool scopedClip = clipPath && save && restoreToCount;
 
     bool failed = false;
-    const auto hook = [&](HwuiFunction function, uint64_t prologue, void* replacement,
-                          void** original, const char* name) {
+    const auto hook = [&](HwuiFunction function, void* replacement, void** original, const char* name) {
         auto* target = profile.get(function);
-        if (!target || readValue<uint64_t>(target) != prologue) {
+        if (!target || profile.size(function) < 16U) {
             return false;
         }
         const int result = backend.hook(target, replacement, original);
@@ -425,28 +443,31 @@ hyperround::InstallResult installHooks(const hyperround::HookBackend& backend) {
     };
 
     const bool draw = paths && drawPath &&
-        hook(HwuiFunction::SmoothDraw, 0x6db63befd503233f,
-             reinterpret_cast<void*>(replaceSmoothDraw), &originalDraw, "SmoothCorner draw");
+        hook(HwuiFunction::SmoothDraw, reinterpret_cast<void*>(replaceSmoothDraw),
+             &originalDraw, "SmoothCorner draw");
     const bool clip = paths && clipPath &&
-        hook(HwuiFunction::SmoothClip, 0x6db923e9d503233f,
-             reinterpret_cast<void*>(replaceSmoothClip), &originalClip, "SmoothCorner clip");
+        hook(HwuiFunction::SmoothClip, reinterpret_cast<void*>(replaceSmoothClip),
+             &originalClip, "SmoothCorner clip");
     hooksActive.store(draw || clip, std::memory_order_release);
 
     const auto normals = hyperround::installGlassNormalHooks(backend, profile);
+    void* glassCapsuleReplacement = profile.glassHasOffscreen
+        ? reinterpret_cast<void*>(replaceDrawGlass12)
+        : reinterpret_cast<void*>(replaceDrawGlass11);
     const bool glass = normals == InstallResult::Installed ||
         (normals == InstallResult::Skipped && paths && scopedClip &&
-         hook(HwuiFunction::GlassDraw, 0x6db63befd503233f,
-              reinterpret_cast<void*>(replaceDrawGlass), &originalGlass, "MiGlass capsule"));
+         hook(HwuiFunction::GlassDraw, glassCapsuleReplacement, &originalGlass, "MiGlass capsule"));
     const auto bloom = hyperround::installMaterialBloomHook(backend, profile);
     const bool blur = paths && clipPath &&
-        hook(HwuiFunction::BlurClip, 0xd102c3ffd503233f,
-             reinterpret_cast<void*>(replaceClipBlurOutline), &originalClipBlurOutline, "Blur outline");
+        hook(HwuiFunction::BlurClip, reinterpret_cast<void*>(replaceClipBlurOutline),
+             &originalClipBlurOutline, "Blur outline");
 
     if (diagnosticsEnabled) {
         __android_log_print(ANDROID_LOG_DEBUG, kLogTag,
-                            "HWUI %.*s: smooth draw=%d clip=%d, blur=%d, glass=%d normals=%d, bloom=%d",
+                            "HWUI %.*s: smooth draw=%d clip=%d, blur=%d, glass=%d normals=%d offscreen=%d cache=%d, bloom=%d",
                             static_cast<int>(profile.match.size()), profile.match.data(),
                             draw, clip, blur, glass, normals == InstallResult::Installed,
+                            profile.glassHasOffscreen, profile.glassCacheTunable,
                             bloom == InstallResult::Installed);
     }
     if (draw || clip || blur || glass || bloom == InstallResult::Installed) {
@@ -462,9 +483,10 @@ bool hyperround::hwuiDiagnosticsEnabled() {
     return diagnosticsEnabled;
 }
 
-hyperround::InstallResult hyperround::installHwuiHooks(const HookBackend& backend) {
+hyperround::InstallResult hyperround::installHwuiHooks(const HookBackend& backend,
+                                                       std::string_view profileCache) {
     static std::once_flag once;
     static InstallResult result;
-    std::call_once(once, [&] { result = installHooks(backend); });
+    std::call_once(once, [&] { result = installHooks(backend, profileCache); });
     return result;
 }
