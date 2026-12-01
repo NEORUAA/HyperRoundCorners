@@ -1,14 +1,17 @@
 .app-picker {
+  --picker-top-gap: max(1rem, calc(.5rem + var(--inset-top)));
+  --picker-footer-padding: max(1rem, calc(.5rem + var(--inset-bottom)));
   position: fixed;
-  inset: auto 0 0;
-  width: min(38rem, 100%);
-  height: min(46rem, calc(100% - 1rem));
-  height: min(46rem, calc(100dvh - 1rem));
+  inset: auto var(--inset-right) 0 var(--inset-left);
+  width: min(38rem, calc(100% - var(--inset-left) - var(--inset-right)));
+  height: min(46rem, calc(100% - var(--picker-top-gap)));
+  height: min(46rem, calc(100dvh - var(--picker-top-gap)));
   max-width: 100%;
   max-height: none;
   margin: 0 auto;
   padding: .375rem 0 0;
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
   border: 0;
   border-radius: 38px 38px 0 0;
   background: #f2f2f7;
@@ -33,8 +36,11 @@
 
 @media (min-width: 40rem) {
   .app-picker {
-    inset: 0;
-    height: min(46rem, calc(100% - 2rem));
+    --picker-vertical-gap: max(2rem, calc(var(--inset-top) + var(--inset-bottom)));
+    --picker-footer-padding: 1rem;
+    inset: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
+    height: min(46rem, calc(100% - var(--picker-vertical-gap)));
+    height: min(46rem, calc(100dvh - var(--picker-vertical-gap)));
     margin: auto;
     border-radius: 32px;
   }
@@ -252,7 +258,7 @@
   display: grid;
   flex: none;
   gap: .375rem;
-  padding: .5rem var(--gutter) max(1rem, env(safe-area-inset-bottom));
+  padding: .5rem var(--gutter) var(--picker-footer-padding);
   text-align: center;
 }
 

@@ -21,6 +21,10 @@
   --radius-card: 26px;
   --radius-control: 999px;
   --gutter: 16px;
+  --inset-top: max(var(--window-inset-top, 0px), env(safe-area-inset-top, 0px));
+  --inset-right: max(var(--window-inset-right, 0px), env(safe-area-inset-right, 0px));
+  --inset-bottom: max(var(--window-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  --inset-left: max(var(--window-inset-left, 0px), env(safe-area-inset-left, 0px));
 }
 
 @media (prefers-color-scheme: dark) {
@@ -47,7 +51,13 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; color: var(--text); background: var(--canvas); }
+body {
+  margin: 0;
+  padding-left: var(--inset-left);
+  padding-right: var(--inset-right);
+  color: var(--text);
+  background: var(--canvas);
+}
 
 main {
   display: flex;
@@ -56,7 +66,7 @@ main {
   min-block-size: 100vh;
   min-block-size: 100dvh;
   margin-inline: auto;
-  padding: 20px var(--gutter) 0;
+  padding: calc(20px + var(--inset-top)) var(--gutter) 0;
 }
 
 h1 {
@@ -292,7 +302,7 @@ textarea[aria-invalid="true"] { border-color: var(--error); }
   position: sticky;
   inset-block-end: 0;
   margin-block-start: auto;
-  padding: 10px 0 max(14px, env(safe-area-inset-bottom));
+  padding: 10px 0 max(14px, calc(8px + var(--inset-bottom)));
   background: var(--canvas);
 }
 
@@ -308,12 +318,13 @@ textarea[aria-invalid="true"] { border-color: var(--error); }
 #status[data-error="true"], #transfer-status[data-error="true"] { color: var(--error); }
 
 .sheet {
+  --sheet-top-gap: max(12px, var(--inset-top));
   position: fixed;
-  inset: auto 0 0;
-  inline-size: min(36rem, calc(100% - 16px));
+  inset: auto var(--inset-right) var(--inset-bottom) var(--inset-left);
+  inline-size: min(36rem, calc(100% - var(--inset-left) - var(--inset-right) - 16px));
   max-inline-size: none;
-  max-block-size: calc(100% - 20px);
-  max-block-size: calc(100dvh - 20px);
+  max-block-size: calc(100% - var(--sheet-top-gap) - var(--inset-bottom) - 8px);
+  max-block-size: calc(100dvh - var(--sheet-top-gap) - var(--inset-bottom) - 8px);
   margin: 0 auto 8px;
   padding: 0;
   overflow: auto;
@@ -372,7 +383,7 @@ textarea[aria-invalid="true"] { border-color: var(--error); }
 }
 
 .close-button::after { transform: translate(-50%, -50%) rotate(-45deg); }
-.sheet-content { padding: 4px var(--gutter) max(16px, env(safe-area-inset-bottom)); }
+.sheet-content { padding: 4px var(--gutter) 16px; }
 #transfer-status:not(:empty) { margin-block-start: 8px; }
 
 .transfer-actions {
