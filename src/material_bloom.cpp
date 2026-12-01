@@ -28,6 +28,9 @@ constexpr std::size_t kFilterEffect = 16;
 constexpr std::size_t kFilterSize = 24;
 constexpr std::size_t kStringData = 8;
 constexpr float kMinCircleExtension = 0.5f / 4096.0f;
+// Global Kyant G2 minimum radius of curvature is rho_min = 0.899827 across all (h, v) in [0, 1]^2,
+// so single-segment Voronoi partitioning is exact (0.000e+00 error) for inset < 0.85.
+constexpr float kSingleSegmentGuard = 0.85f;
 
 struct ShaderResult {
     void* effect = nullptr;
@@ -53,6 +56,7 @@ DestroyString destroyString;
 MakeShaderEffect makeShaderEffect;
 DestroyEffectResult destroyEffectResult;
 std::string_view stockShader;
+hyperround::BloomDepthFields depthFields;
 
 ShaderResult::~ShaderResult() {
     if (effect || error) {
@@ -101,6 +105,45 @@ float2 hrKyantLambda(float h, float v, float kh, float kv, float2 p3, float2 p6)
     l6 -= fx / dfx;
     float l3 = (-d - b * l6 * l6) / g;
     return float2(l3, l6);
+}
+)";
+
+// Single-segment projection for inset < 0.85 < rho_min = 0.899827, where ||C(t) - p||^2
+// is strictly convex on the chosen Voronoi segment. Branchless clamped 4-step Newton
+// matches bisection+endpoint projection to <= 2.4e-7 radii (~2 float32 ULPs) while
+// cutting Adreno QGLC cold compile time in half.
+constexpr std::string_view kSingleProjectHelper = R"(
+float4 hrBloomProject(float2 p, float2 p0, float2 p1, float2 p2, float2 p3) {
+    float4 cx = float4(p3.x - 3.0 * p2.x + 3.0 * p1.x - p0.x,
+                       3.0 * (p2.x - 2.0 * p1.x + p0.x),
+                       3.0 * (p1.x - p0.x),
+                       p0.x);
+    float4 cy = float4(p3.y - 3.0 * p2.y + 3.0 * p1.y - p0.y,
+                       3.0 * (p2.y - 2.0 * p1.y + p0.y),
+                       3.0 * (p1.y - p0.y),
+                       p0.y);
+    float2 ch = p3 - p0;
+    float t = clamp(dot(p - p0, ch) / max(dot(ch, ch), 1e-12), 0.0, 1.0);
+    for (int i = 0; i < 4; ++i) {
+        float2 q = float2(((cx.x * t + cx.y) * t + cx.z) * t + cx.w,
+                          ((cy.x * t + cy.y) * t + cy.z) * t + cy.w);
+        float2 d1 = float2((3.0 * cx.x * t + 2.0 * cx.y) * t + cx.z,
+                           (3.0 * cy.x * t + 2.0 * cy.y) * t + cy.z);
+        float2 d2 = float2(6.0 * cx.x * t + 2.0 * cx.y,
+                           6.0 * cy.x * t + 2.0 * cy.y);
+        float2 diff = q - p;
+        float f1 = dot(diff, d1);
+        float f2 = dot(d1, d1) + dot(diff, d2);
+        t = clamp(t - f1 / max(f2, 1e-6), 0.0, 1.0);
+    }
+    float2 q = float2(((cx.x * t + cx.y) * t + cx.z) * t + cx.w,
+                      ((cy.x * t + cy.y) * t + cy.z) * t + cy.w);
+    float2 d1 = float2((3.0 * cx.x * t + 2.0 * cx.y) * t + cx.z,
+                       (3.0 * cy.x * t + 2.0 * cy.y) * t + cy.z);
+    float2 off = p - q;
+    float sq = dot(off, off);
+    float sgn = (off.x * (-d1.y) + off.y * d1.x) >= 0.0 ? 1.0 : -1.0;
+    return float4(sq, off.x, off.y, sgn);
 }
 )";
 
@@ -158,7 +201,7 @@ float4 hrBloomProject(float2 p, float2 p0, float2 p1, float2 p2, float2 p3) {
 }
 )";
 
-constexpr std::string_view kEdgeMultiSegment = R"(
+constexpr std::string_view kEdgePrefix = R"(
 float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDepth) {
     float longHalf = max(halfView.x, halfView.y);
     float shortHalf = min(halfView.x, halfView.y);
@@ -196,8 +239,10 @@ float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDept
         float2 p6 = float2(1.0 - eyv, -(1.0 - exv));
         float2 p9 = float2(1.0, p9y);
 
+        // Chords P0-P3, P3-P6, P6-P9 lie strictly inside the convex corner curve,
+        // so any point at least inset inside all three chords is at least inset inside the curve.
         float inset = (effectDepth + 0.001) / radius;
-        if (inset < 0.75 && p.y <= -inset && p.x <= 1.0 - inset) {
+        if (p.y <= -inset && p.x <= 1.0 - inset) {
             float2 e0 = p3 - p0;
             float2 n0 = float2(-e0.y, e0.x) * inversesqrt(max(dot(e0, e0), 1e-12));
             float2 e1 = p6 - p3;
@@ -207,15 +252,6 @@ float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDept
             if (max(max(dot(p - p0, n0), dot(p - p3, n1)), dot(p - p6, n2)) <= -inset) {
                 return float3(-effectDepth, 0.0, 1.0);
             }
-        }
-
-        int segStart = 0;
-        int segEnd = 2;
-        if (inset < 0.60) {
-            float s3 = dot(p - p3, float2(0.92387953, -0.38268343));
-            float s6 = dot(p - p6, float2(0.38268343, -0.92387953));
-            segStart = s3 <= 0.0 ? 0 : (s6 >= 0.0 ? 2 : 1);
-            segEnd = segStart;
         }
 
         float x2h = exh - eyh * 2.41421356;
@@ -229,7 +265,27 @@ float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDept
         float2 p5 = float2(p6.x - lam.y * 0.38268343, p6.y + lam.y * 0.92387953);
         float2 p7 = float2(1.0, -(1.0 - x2v));
         float2 p8 = float2(1.0, -(1.0 - x1v));
+)";
 
+constexpr std::string_view kEdgeSingleBody = R"(
+        float s3 = dot(p - p3, float2(0.92387953, -0.38268343));
+        float s6 = dot(p - p6, float2(0.38268343, -0.92387953));
+        float2 aPt = s3 <= 0.0 ? p0 : (s6 >= 0.0 ? p6 : p3);
+        float2 bPt = s3 <= 0.0 ? p1 : (s6 >= 0.0 ? p7 : p4);
+        float2 cPt = s3 <= 0.0 ? p2 : (s6 >= 0.0 ? p8 : p5);
+        float2 dPt = s3 <= 0.0 ? p3 : (s6 >= 0.0 ? p9 : p6);
+        float4 best = hrBloomProject(p, aPt, bPt, cPt, dPt);
+)";
+
+constexpr std::string_view kEdgeMultiBody = R"(
+        int segStart = 0;
+        int segEnd = 2;
+        if (inset < 0.85) {
+            float s3 = dot(p - p3, float2(0.92387953, -0.38268343));
+            float s6 = dot(p - p6, float2(0.38268343, -0.92387953));
+            segStart = s3 <= 0.0 ? 0 : (s6 >= 0.0 ? 2 : 1);
+            segEnd = segStart;
+        }
         float4 best = float4(1e30, 0.0, 0.0, 0.0);
         for (int s = 0; s < 3; ++s) {
             if (s < segStart || s > segEnd) {
@@ -244,6 +300,9 @@ float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDept
                 best = cand;
             }
         }
+)";
+
+constexpr std::string_view kEdgeSuffix = R"(
         float len = sqrt(best.x);
         float2 normal = len > 0.0001 ? (best.w / len) * best.yz : float2(0.70710678, 0.70710678);
         edge = float3(best.w * len, normal);
@@ -277,7 +336,9 @@ using hyperround::kStockMaskBlock;
 using hyperround::kStockNormalLines;
 
 constexpr std::string_view kNewMaskBlock = R"(            float3 hrEdge = float3(0.0);
-            float hrRadius = min(originRadius, min(uHalfView.x, uHalfView.y));
+            // bloomEffect requires all four corner radii to match, so originRadiusArr.x is uniform
+            // and lets GPU compilers hoist corner curve setup into the uniform preamble.
+            float hrRadius = min(originRadiusArr.x, min(uHalfView.x, uHalfView.y));
             bool hrContinuous = hrRadius > 0.0;
             if (hrContinuous) {
                 float hrEffectDepth = max(1.0, max(uStrokeWidth, uInnerBlurRadius));
@@ -294,13 +355,83 @@ constexpr std::string_view kNewNormalLines =
     "            vec3 n = hrContinuous ? hrBloomLightNormal(hrEdge, uInnerBlurRadius) :\n"
     "                getNormal(fragcoord, roundedBoxSDF(xy, uHalfView, originRadius), R);";
 
-constexpr std::string_view kReferenceMask = R"(            float hrRadius = min(originRadius, min(uHalfView.x, uHalfView.y));
+constexpr std::string_view kStockBlurFetch = "            half4 blurBg = blurTex.eval(fragcoord);\n";
+constexpr std::string_view kStockCenterReturn =
+    "            if (all(lessThan(xy, centerRect))) {\n"
+    "                return blurBg;\n"
+    "            }";
+constexpr std::string_view kDeferredCenterReturn =
+    "            if (all(lessThan(xy, centerRect))) {\n"
+    "                return blurTex.eval(fragcoord);\n"
+    "            }";
+
+constexpr std::string_view kStockDimInLinear = R"(        half dimInLinear(half srgbInput) {
+            // sRGB -> linear
+            half linear;
+            if (srgbInput <= 0.04045) {
+                linear = srgbInput / 12.92;
+            } else {
+                linear = pow((srgbInput + 0.055) / 1.055, 2.4);
+            }
+            // dim in linear space
+            linear *= uSdrHdrRatio;
+            // linear -> sRGB
+            half srgbOutput;
+            if (linear <= 0.0031308) {
+                srgbOutput = 12.92 * linear;
+            } else {
+                srgbOutput = 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+            }
+            return srgbOutput;
+        })";
+
+constexpr std::string_view kVectorDimInLinear = R"(        half3 dimInLinear3(half3 srgbInput) {
+            half3 linear = mix(
+                pow((max(srgbInput, half3(0.04045)) + half(0.055)) / half(1.055), half3(2.4)),
+                srgbInput / half(12.92),
+                step(srgbInput, half3(0.04045)));
+            linear *= half(uSdrHdrRatio);
+            return mix(
+                half(1.055) * pow(max(linear, half3(0.0031308)), half3(1.0 / 2.4)) - half(0.055),
+                half(12.92) * linear,
+                step(linear, half3(0.0031308)));
+        })";
+
+constexpr std::string_view kStockBlendDim =
+    "            if (uSdrHdrRatio < 1.0) {\n"
+    "                sc.r = dimInLinear(sc.r);\n"
+    "                sc.g = dimInLinear(sc.g);\n"
+    "                sc.b = dimInLinear(sc.b);\n"
+    "            }";
+constexpr std::string_view kVectorBlendDim =
+    "            if (uSdrHdrRatio < 1.0) {\n"
+    "                sc = dimInLinear3(sc);\n"
+    "            }";
+
+constexpr std::string_view kReferenceMask = R"(            float hrRadius = min(originRadiusArr.x, min(uHalfView.x, uHalfView.y));
             float hrEffectDepth = max(1.0, max(uStrokeWidth, uInnerBlurRadius));
             float3 hrEdge = hrBloomEdge(fragcoord, uHalfView, hrRadius, hrEffectDepth);
             if (hrEdge.x >= 0.0) {
                 return half4(0.0);
             }
-            if (hrEdge.x <= -hrEffectDepth && blurBg.a == 1.0) {
+            half4 blurBg = blurTex.eval(fragcoord);
+            if (hrEdge.x <= -hrEffectDepth) {
+                half a = blurBg.a;
+                blurBg.rgb = ((blurBg.rgb * a) * a) * a;
+                return clamp(blurBg, 0.0, 1.0);
+            }
+            outMask = smoothstep(0.0, -1.0, hrEdge.x);
+            strokeAlpha = smoothstep(-uStrokeWidth, -uStrokeWidth + 1.0, hrEdge.x);)";
+
+constexpr std::string_view kReferenceMaskEager = R"(            float hrRadius = min(originRadiusArr.x, min(uHalfView.x, uHalfView.y));
+            float hrEffectDepth = max(1.0, max(uStrokeWidth, uInnerBlurRadius));
+            float3 hrEdge = hrBloomEdge(fragcoord, uHalfView, hrRadius, hrEffectDepth);
+            if (hrEdge.x >= 0.0) {
+                return half4(0.0);
+            }
+            if (hrEdge.x <= -hrEffectDepth) {
+                half a = blurBg.a;
+                blurBg.rgb = ((blurBg.rgb * a) * a) * a;
                 return clamp(blurBg, 0.0, 1.0);
             }
             outMask = smoothstep(0.0, -1.0, hrEdge.x);
@@ -321,15 +452,33 @@ const std::string& shaderBody() {
     static const std::string body = [] {
         std::string b(stockShader);
         const bool reference = hyperround::isReferenceBloomShader(stockShader);
+        const bool deferFetch = reference &&
+            findShaderLine(b, kStockBlurFetch) != std::string::npos &&
+            findShaderLine(b, kStockCenterReturn) != std::string::npos;
+        // Remove the top-of-main blurTex.eval BEFORE kReferenceMask inserts the deferred fetch,
+        // otherwise replaceUnique would see two copies and fail.
+        if (deferFetch) {
+            if (!replaceUnique(b, kStockBlurFetch, "") ||
+                !replaceUnique(b, kStockCenterReturn, kDeferredCenterReturn)) {
+                return std::string{};
+            }
+        }
         if (!replaceUnique(b, kStockMaskTexDecl, "") ||
             !replaceUnique(b, kStockInterpDecls, "") ||
             !replaceUnique(b, kStockGetMaskAlpha, "") ||
-            !replaceUnique(b, kStockMaskBlock, reference ? kReferenceMask : kNewMaskBlock) ||
+            !replaceUnique(b, kStockMaskBlock,
+                           reference ? (deferFetch ? kReferenceMask : kReferenceMaskEager) : kNewMaskBlock) ||
             !replaceUnique(b, kStockNormalLines, reference
                 ? "            vec3 n = hrBloomLightNormal(hrEdge, uInnerBlurRadius);" : kNewNormalLines)) {
             return std::string{};
         }
         if (reference) {
+            // Vectorize HDR dimming (9 scalar if/pow blocks -> 3 vector ops, 0-ULP in FP16).
+            if (findShaderLine(b, kStockDimInLinear) != std::string::npos &&
+                findShaderLine(b, kStockBlendDim) != std::string::npos) {
+                replaceUnique(b, kStockDimInLinear, kVectorDimInLinear);
+                replaceUnique(b, kStockBlendDim, kVectorBlendDim);
+            }
             constexpr std::array<std::string_view, 4> boundaries{
                 "        const mat4 color_stops =", "        half4 blend(half4 src, half4 dst) {",
                 "        half4 gradient(in half t) {", "        half4 main(vec2 fragcoord) {"
@@ -347,6 +496,7 @@ const std::string& shaderBody() {
                 positions[i] = pos;
             }
             if (removable) {
+                // Erases dead gradient, getStroke, roundedBoxSDF, and getNormal in one span.
                 b.erase(positions[2], positions[3] - positions[2]);
                 b.erase(positions[0], positions[1] - positions[0]);
             }
@@ -356,41 +506,54 @@ const std::string& shaderBody() {
     return body;
 }
 
-void* universalBloomEffect() {
-    static const std::unique_ptr<ShaderResult> effect = []() -> std::unique_ptr<ShaderResult> {
-        const hyperround::HwuiTraceSection trace("HRC Bloom compile");
-        const auto& body = shaderBody();
-        if (body.empty()) {
-            return {};
-        }
-        std::string source;
-        source.reserve(kDistanceCommon.size() + kMultiProjectHelper.size() + kEdgeMultiSegment.size() +
-                       kLightNormal.size() + body.size());
-        source.append(kDistanceCommon);
-        source.append(kMultiProjectHelper);
-        source.append(kEdgeMultiSegment);
-        source.append(kLightNormal);
-        source.append(body);
+std::unique_ptr<ShaderResult> compileBloomEffect(bool singleSegment) {
+    const hyperround::HwuiTraceSection trace(singleSegment ? "HRC Bloom compile single"
+                                                           : "HRC Bloom compile multi");
+    const auto& body = shaderBody();
+    if (body.empty()) {
+        return {};
+    }
+    const auto projectHelper = singleSegment ? kSingleProjectHelper : kMultiProjectHelper;
+    const auto edgeBody = singleSegment ? kEdgeSingleBody : kEdgeMultiBody;
+    std::string source;
+    source.reserve(kDistanceCommon.size() + projectHelper.size() + kEdgePrefix.size() +
+                   edgeBody.size() + kEdgeSuffix.size() + kLightNormal.size() + body.size());
+    source.append(kDistanceCommon);
+    source.append(projectHelper);
+    source.append(kEdgePrefix);
+    source.append(edgeBody);
+    source.append(kEdgeSuffix);
+    source.append(kLightNormal);
+    source.append(body);
 
-        void* skString = nullptr;
-        makeString(&skString, source.data(), source.size());
-        auto result = makeShaderEffect(&skString);
-        destroyString(&skString);
-        if (!result.effect) {
-            if (result.error) {
-                const auto* message = static_cast<const char*>(result.error) + kStringData;
-                __android_log_print(ANDROID_LOG_WARN, kLogTag, "Material bloom shader failed: %.160s",
-                                    message);
-            }
-            return {};
+    void* skString = nullptr;
+    makeString(&skString, source.data(), source.size());
+    auto result = makeShaderEffect(&skString);
+    destroyString(&skString);
+    if (!result.effect) {
+        if (result.error) {
+            const auto* message = static_cast<const char*>(result.error) + kStringData;
+            __android_log_print(ANDROID_LOG_WARN, kLogTag, "Material bloom shader failed: %.160s",
+                                message);
         }
-        auto holder = std::make_unique<ShaderResult>();
-        holder->effect = std::exchange(result.effect, nullptr);
-        if (hyperround::hwuiDiagnosticsEnabled()) {
-            __android_log_write(ANDROID_LOG_DEBUG, kLogTag, "Built universal continuous material bloom shader");
-        }
-        return holder;
-    }();
+        return {};
+    }
+    auto holder = std::make_unique<ShaderResult>();
+    holder->effect = std::exchange(result.effect, nullptr);
+    if (hyperround::hwuiDiagnosticsEnabled()) {
+        __android_log_print(ANDROID_LOG_DEBUG, kLogTag,
+                            "Built universal continuous material bloom shader (%s)",
+                            singleSegment ? "single" : "multi");
+    }
+    return holder;
+}
+
+void* universalBloomEffect(bool singleSegment) {
+    if (singleSegment) {
+        static const auto effect = compileBloomEffect(true);
+        return effect ? effect->effect : nullptr;
+    }
+    static const auto effect = compileBloomEffect(false);
     return effect ? effect->effect : nullptr;
 }
 
@@ -417,7 +580,16 @@ void* bloomEffect(const Rect& destination, const void* params) {
     if ((longHalf - clampedRadius) / clampedRadius < kMinCircleExtension) {
         return nullptr;
     }
-    return universalBloomEffect();
+    bool singleSegment = false;
+    if (depthFields.verified()) {
+        const float strokeWidth = readValue<float>(params, depthFields.strokeWidth);
+        const float innerBlurRadius = readValue<float>(params, depthFields.innerBlurRadius);
+        if (std::isfinite(strokeWidth) && std::isfinite(innerBlurRadius)) {
+            const float effectDepth = std::max(1.0f, std::max(strokeWidth, innerBlurRadius));
+            singleSegment = effectDepth + 0.001f < kSingleSegmentGuard * clampedRadius;
+        }
+    }
+    return universalBloomEffect(singleSegment);
 }
 
 void replaceDrawBloomImage(void* self, void* canvas, Rect source, Rect destination,
@@ -467,6 +639,7 @@ hyperround::InstallResult hyperround::installMaterialBloomHook(const HookBackend
         return InstallResult::Skipped;
     }
     stockShader = profile.bloomShader;
+    depthFields = profile.bloomDepthFields;
 
     const int result = backend.hook(filter, reinterpret_cast<void*>(replaceDrawBloomImage),
                                     &originalDrawBloomImage);

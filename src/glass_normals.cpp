@@ -41,7 +41,7 @@ constexpr int kTextureLimit = 512;
 constexpr int kGeometrySubpixels = 8;
 constexpr int kSubdivisions = 24;
 constexpr float kDepthSaturation = 0.85f;
-constexpr float kSingleCubicGuard = 0.60f;
+constexpr float kSingleCubicGuard = 0.85f;
 
 struct SkCanvas;
 struct SkPaint;

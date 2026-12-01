@@ -229,6 +229,9 @@ void requireSameShift(const HwuiProfile& baseline, const HwuiProfile& other,
     require(other.bloomShader == shader, "Resolved Bloom shader mismatch");
     require(other.glassHasOffscreen == baseline.glassHasOffscreen, "MiGlass offscreen flag mismatch");
     require(other.glassCacheTunable == baseline.glassCacheTunable, "MiGlass cache flag mismatch");
+    require(other.bloomDepthFields.strokeWidth == baseline.bloomDepthFields.strokeWidth &&
+            other.bloomDepthFields.innerBlurRadius == baseline.bloomDepthFields.innerBlurRadius,
+            "Relocation changed the verified Bloom depth fields");
 }
 
 struct PatchedWord {
@@ -331,6 +334,36 @@ void verifyStructuralAbiMutations(const HwuiProfile& baseline, std::string_view 
         require(!mutated.get(HwuiFunction::GlassLookup), "Broken Glass chain still exposed GlassLookup");
         require(!mutated.get(HwuiFunction::GlassNormal), "Broken Glass chain still exposed GlassNormal");
         require(mutated.get(HwuiFunction::SmoothDraw), "Glass mutation broke SmoothDraw");
+    }
+
+    if (baseline.bloomDepthFields.verified()) {
+        auto* draw = baseline.get<uint8_t*>(HwuiFunction::BloomDraw);
+        std::vector<PatchedWord> words;
+        auto change = [&](size_t at, uint32_t replacement) {
+            words.push_back({draw + at, read<uint32_t>(draw + at)});
+            std::memcpy(draw + at, &replacement, sizeof(replacement));
+        };
+        // Move both source fields and change an unrelated gradient constant.
+        change(0x88, (read<uint32_t>(draw + 0x88) & ~(0x7fU << 15)) | (2U << 15));
+        change(0xa4, (read<uint32_t>(draw + 0xa4) & ~(0xfffU << 10)) | (9U << 10));
+        change(0x728, read<uint32_t>(draw + 0x728) ^ (1U << 5));
+        const auto moved = resolveHwuiProfile(cache);
+        require(moved.bloomDepthFields.strokeWidth == 8 && moved.bloomDepthFields.innerBlurRadius == 36,
+                "Ignored the relocated Bloom inputs");
+        change(0xa4, read<uint32_t>(draw + 0xa4) ^ (1U << 5));
+        const auto unrelated = resolveHwuiProfile(cache);
+        std::reverse(words.begin(), words.end());
+        restoreWords(words);
+        require(unrelated.get(HwuiFunction::BloomDraw) && !unrelated.bloomDepthFields.verified(),
+                "Unrelated base register enabled specialized Bloom");
+        // A redirected reference still points into read-only string data.
+        // Its identity, not its address range, must decide specialization.
+        words.clear();
+        change(0x6c4, read<uint32_t>(draw + 0x6c4) ^ (1U << 10));
+        const auto wrongName = resolveHwuiProfile(cache);
+        restoreWords(words);
+        require(wrongName.get(HwuiFunction::BloomDraw) && !wrongName.bloomDepthFields.verified(),
+                "Wrong uniform name enabled specialized Bloom");
     }
 
     // 5. Corrupt GlassEvict's +0x40 load -> disable glassCacheTunable while keeping GlassDraw.
@@ -456,6 +489,8 @@ void verify(const char* path) {
     require(cached.match == "cached symbols", "Expected Tier 1 cached symbols match");
     requireFullProfile(cached, "Tier 1 cache");
     const std::string shader(cached.bloomShader);
+    std::printf("%s: Bloom depth fields %u, %u\n", path, unsigned(cached.bloomDepthFields.strokeWidth),
+                unsigned(cached.bloomDepthFields.innerBlurRadius));
     verifyStructuralAbiMutations(cached, cache);
 
     firmware.map(kShift, false, "libhwui.so");

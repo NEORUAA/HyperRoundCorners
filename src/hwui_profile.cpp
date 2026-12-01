@@ -24,7 +24,6 @@ namespace {
 
 using BuildId = std::array<uint8_t, kHwuiBuildIdSize>;
 
-#ifndef HRC_OFFLINE_CACHE_ONLY
 struct Fingerprint {
     uint16_t anchorOffset;
     uint64_t anchor;
@@ -49,7 +48,6 @@ struct KnownLayout {
 };
 
 #include "hwui_profiles.inc"
-#endif
 
 constexpr uint64_t kHashOffset = 0xcbf29ce484222325ULL;
 constexpr uint64_t kHashPrime = 0x100000001b3ULL;
@@ -133,6 +131,8 @@ struct ImageSegment {
 struct ImageView {
     std::vector<ImageSegment> loads;
     uint64_t firstLoadVaddr = 0;
+    uint64_t dynamicAddress = 0;
+    size_t dynamicSize = 0;
 
     bool findVaddr(uint64_t address, size_t extent, uint32_t requiredFlags,
                    uint32_t forbiddenFlags, const uint8_t*& outPtr) const {
@@ -175,6 +175,10 @@ ImageView makeImageView(const dl_phdr_info& image) {
     bool foundFirst = false;
     for (size_t i = 0; i < image.dlpi_phnum; ++i) {
         const auto& header = image.dlpi_phdr[i];
+        if (header.p_type == 2) { // PT_DYNAMIC
+            view.dynamicAddress = header.p_vaddr;
+            view.dynamicSize = header.p_filesz;
+        }
         if (header.p_type != PT_LOAD) {
             continue;
         }
@@ -706,6 +710,268 @@ void clearRole(HwuiProfile& profile, HwuiFunction role) {
     profile.sizes[idx] = 0;
 }
 
+bool bloomUniformName(const ImageView& view, uint64_t pc, uint32_t pageOp, uint32_t addOp,
+                      std::string_view name) {
+    if ((pageOp & 0x9f00001fU) != 0x90000002U || (addOp & 0xffc003ffU) != 0x91000042U) return false;
+    const uint32_t pages = ((pageOp >> 29) & 3U) | (((pageOp >> 5) & 0x7ffffU) << 2);
+    const int64_t delta = (static_cast<int64_t>(pages ^ 0x100000U) - 0x100000) * 4096;
+    const auto address = (pc & ~uint64_t{4095}) + delta + ((addOp >> 10) & 0xfffU);
+    const uint8_t* text = nullptr;
+    return view.findVaddr(address, name.size() + 1, PF_R, PF_W | PF_X, text) &&
+           std::memcmp(text, name.data(), name.size()) == 0 && text[name.size()] == 0;
+}
+
+uint64_t bloomPage(uint64_t pc, uint32_t op) {
+    const uint32_t imm = ((op >> 29) & 3U) | (((op >> 5) & 0x7ffffU) << 2);
+    const int64_t delta = (static_cast<int64_t>(imm ^ 0x100000U) - 0x100000) * 4096;
+    return (pc & ~uint64_t{4095}) + delta;
+}
+
+bool bloomGlobalReference(const ImageView& view, const uint8_t* code, uint64_t entry,
+                          DataReference ref, uint32_t word) {
+    const uint32_t page = read<uint32_t>(code + ref.adrp);
+    const unsigned base = (word >> 5) & 31U;
+    if (base == 31 || (page & 0x9f00001fU) != (0x90000000U | base)) return false;
+    const auto op = word & 0xffc00000U;
+    const unsigned scale = op == 0x91000000U ? 0 : (word >> 30);
+    const unsigned width = 1U << scale;
+    const uint64_t va = bloomPage(entry + ref.adrp, page) + ((word >> 10) & 0xfffU) * width;
+    const uint32_t flags = PF_R | (ref.writable ? PF_W : 0);
+    for (const auto& seg : view.loads) {
+        if ((seg.flags & (PF_R | PF_W | PF_X)) != flags || va < seg.vaddr) continue;
+        const uint64_t length = ref.writable ? seg.memsz : seg.filesz;
+        if (width <= length && va - seg.vaddr <= length - width) {
+            if (!ref.writable && op == 0x91000000U) {
+                for (const auto& [name, use] : {std::pair{"uStrokeWidth", 0x6c4}, {"uInnerBlurRadius", 0x780}}) {
+                    const size_t size = std::strlen(name) + 1;
+                    if (ref.instruction != use && seg.containsVaddr(va, size) &&
+                        std::memcmp(seg.data + (va - seg.vaddr), name, size) == 0) return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool bloomCallTarget(const ImageView& view, uint64_t pc, uint32_t branch, size_t size,
+                     uint64_t& address, const uint8_t*& code) {
+    if ((branch & 0xfc000000U) != 0x94000000U) return false;
+    const uint32_t imm = branch & 0x3ffffffU;
+    address = pc + (static_cast<int64_t>(imm ^ 0x2000000U) - 0x2000000) * 4;
+    return view.findVaddr(address, size, PF_R | PF_X, PF_W, code);
+}
+
+uint64_t bloomHashWord(uint64_t hash, uint32_t word) {
+    for (unsigned shift = 0; shift != 32; shift += 8) {
+        hash = (hash ^ ((word >> shift) & 0xffU)) * kHashPrime;
+    }
+    return hash;
+}
+
+// The scalar source is passed to this Skia assignment by const address. Verify
+// the library imports used by its name lookup and copy-on-write implementation.
+struct BloomImports {
+    const uint8_t* relocations = nullptr;
+    size_t count = 0;
+    uint64_t symbols = 0;
+    uint64_t strings = 0;
+    uint64_t stringSize = 0;
+};
+
+BloomImports bloomImports(const ImageView& view) {
+    BloomImports out;
+    const uint8_t* dynamic = nullptr;
+    if (view.dynamicSize < 16 || !view.findVaddr(view.dynamicAddress, view.dynamicSize, PF_R, 0, dynamic)) return {};
+    uint64_t table = 0, bytes = 0, relKind = 0;
+    for (size_t i = 0; i <= view.dynamicSize - 16; i += 16) {
+        const auto tag = read<uint64_t>(dynamic + i);
+        const auto val = read<uint64_t>(dynamic + i + 8);
+        if (!tag) break;
+        switch (tag) {
+        case 2: bytes = val; break;                            // DT_PLTRELSZ
+        case 5: out.strings = view.firstLoadVaddr + val; break; // DT_STRTAB
+        case 6: out.symbols = view.firstLoadVaddr + val; break; // DT_SYMTAB
+        case 10: out.stringSize = val; break;                  // DT_STRSZ
+        case 20: relKind = val; break;                         // DT_PLTREL
+        case 23: table = view.firstLoadVaddr + val; break;     // DT_JMPREL
+        }
+    }
+    constexpr size_t relaSize = 24;
+    if (relKind != 7 || !out.symbols || !out.strings || !out.stringSize ||
+        !bytes || bytes % relaSize || !view.findVaddr(table, bytes, PF_R, PF_W | PF_X, out.relocations)) return {};
+    out.count = bytes / relaSize;
+    return out;
+}
+
+bool bloomImportMatches(const ImageView& view, const BloomImports& imports, uint64_t address,
+                        const uint8_t* stub, std::string_view expected) {
+    const auto page = read<uint32_t>(stub);
+    const auto load = read<uint32_t>(stub + 4);
+    if ((page & 0x9f00001fU) != 0x90000010U || (load & 0xffc003ffU) != 0xf9400211U ||
+        read<uint32_t>(stub + 8) != (0x91000210U | (((load >> 10) & 0xfffU) * 8U << 10)) ||
+        read<uint32_t>(stub + 12) != 0xd61f0220U) return false;
+    const auto slot = bloomPage(address, page) + ((load >> 10) & 0xfffU) * 8U;
+    for (size_t i = 0; i < imports.count; ++i) {
+        const auto* rel = imports.relocations + i * 24;
+        if (read<uint64_t>(rel) + view.firstLoadVaddr != slot) continue;
+        const auto info = read<uint64_t>(rel + 8);
+        const uint8_t* sym;
+        if (uint32_t(info) != 1026U || !view.findVaddr(imports.symbols + (info >> 32) * sizeof(ElfW(Sym)),
+                                                      sizeof(ElfW(Sym)), PF_R, PF_W | PF_X, sym)) return false;
+        const auto name = read<uint32_t>(sym);
+        const uint8_t* actual;
+        return name < imports.stringSize && expected.size() < imports.stringSize - name &&
+               view.findVaddr(imports.strings + name, expected.size() + 1, PF_R, PF_W | PF_X, actual) &&
+               std::memcmp(actual, expected.data(), expected.size()) == 0 && actual[expected.size()] == 0;
+    }
+    return false;
+}
+
+bool bloomScalarCallee(const ImageView& view, const BloomImports& imports, uint64_t pc, uint32_t branch, bool setter) {
+    const size_t length = setter ? 0x168 : 0x78;
+    uint64_t address;
+    const uint8_t* target;
+    if (!bloomCallTarget(view, pc, branch, length, address, target)) return false;
+    uint64_t hash = kHashOffset;
+    for (uint16_t i = 0; i < length; i += 4) {
+        uint32_t w = read<uint32_t>(target + i);
+        if ((w & 0xfc000000U) == 0x94000000U) {
+            uint64_t va;
+            const uint8_t* called;
+            if (!bloomCallTarget(view, address + i, w, 16, va, called)) return false;
+            const char* name = nullptr;
+            if (!setter && i == 0x54) name = "memcmp";
+            if (setter && i == 0x84) name = "_Znwm";
+            if (setter && i == 0x10c) name = "__android_log_assert";
+            if (setter && i == 0x11c) name = "_ZN6SkData9MakeEmptyEv";
+            if (setter && i == 0x13c) name = "memcpy";
+            if (name) {
+                if (!bloomImportMatches(view, imports, va, called, name)) return false;
+            } else {
+                // The internal unref overwrites X1 with the old data object
+                // before its first call. It never receives the scalar address.
+                if (!setter || i != 0x154 ||
+                    !view.findVaddr(va, 28, PF_R | PF_X, PF_W, called) ||
+                    fnv1a(called, 28) != 0xaa98327ed2f99eabULL) return false;
+            }
+            w &= 0xfc000000U;
+        } else if ((w & 0x9f000000U) == 0x90000000U) {
+            w &= 0x9f00001fU;
+        } else if (setter && (i == 0x34 || i == 0xec || i == 0xf4 || i == 0xfc || i == 0x104)) {
+            if (!bloomGlobalReference(view, target, address, {i, static_cast<uint16_t>(i - 4), false}, w)) return false;
+            if (i == 0x34) {
+                constexpr std::array<uint64_t, 11> sizes{4, 8, 12, 16, 16, 36, 64, 4, 8, 12, 16};
+                const auto table = bloomPage(address + i - 4, read<uint32_t>(target + i - 4)) + ((w >> 10) & 0xfffU);
+                const uint8_t* actual;
+                if (!view.findVaddr(table, sizeof(sizes), PF_R, PF_W | PF_X, actual) ||
+                    std::memcmp(actual, sizes.data(), sizeof(sizes)) != 0) return false;
+            }
+            w &= ~(0xfffU << 10);
+        }
+        hash = bloomHashWord(hash, w);
+    }
+    return hash == (setter ? 0x8b8b9e515b7de599ULL : 0xe260dab0eb3e7961ULL);
+}
+
+// These are the complete live ranges of the two scalar copies in the audited
+// Bloom draw implementation, including its out-of-line predecessors. They start
+// before x4 is saved in x19. Frame slots -0x54 and -0x74 feed the two
+// named assignments; an additional use of -0x54 only replicates a read.
+// The captured ranges end at the second assignment. The draw and
+// compositing tail does not participate. Unknown code on a live path is rejected.
+BloomDepthFields bloomDepthBindings(const ImageView& view, const uint8_t* code,
+                                    size_t size, uint64_t entry) {
+    struct Range { uint16_t begin, end; };
+    constexpr std::array<Range, 3> live{{{0, 0x7ac}, {0xa24, 0xb98}, {0xc84, 0xd20}}};
+    constexpr size_t strokeLoad = 0x88;
+    constexpr size_t blurLoad = 0xa4;
+    if (size < live.back().end || size % 4 != 0) return {};
+    // The input-lifetime shape also fixes the locations of global references.
+    // Reuse the existing relocation list for that shape independent of product.
+    constexpr auto draws = kLayouts.front().fingerprints[static_cast<size_t>(HwuiFunction::BloomDraw)];
+    constexpr auto refs = std::span{kDataReferences}.subspan(draws.referenceStart, draws.referenceCount);
+    size_t refIndex = 0;
+    uint64_t hash = kHashOffset;
+    for (const auto range : live) {
+        for (size_t i = range.begin; i < range.end; i += 4) {
+            auto word = read<uint32_t>(code + i);
+            // LDP S1,S8,[parameter,#offset] and LDR S1,[parameter,#offset].
+            // Only the two input displacements may vary. Register provenance,
+            // the paired load, stores, stack aliases and all branches are checked.
+            if (i == strokeLoad) word &= ~(0x7fU << 15);
+            if (i == blurLoad) word &= ~(0xfffU << 10);
+            if (i == 0x728) word &= ~(0xffffU << 5); // Unrelated gradient angle.
+            while (refIndex < refs.size() && refs[refIndex].instruction < i) ++refIndex;
+            if (refIndex < refs.size() && refs[refIndex].instruction == i) {
+                if (!bloomGlobalReference(view, code, entry, refs[refIndex], word)) return {};
+                word &= ~(0xfffU << 10);
+            } else if ((word & 0xfc000000U) == 0x94000000U) {
+                uint64_t va;
+                const uint8_t* target;
+                if (!bloomCallTarget(view, entry + i, word, 4, va, target) ||
+                    (va >= entry && va - entry < size)) return {};
+                word &= 0xfc000000U;
+            } else if ((word & 0x9f000000U) == 0x90000000U) {
+                word &= 0x9f00001fU;
+            }
+            hash = bloomHashWord(hash, word);
+        }
+    }
+    if (hash != 0xccd2a8b19d5c726fULL) {
+        return {};
+    }
+
+    // Both scalar locals pass by const address to the same setter. The only
+    // other use of the stroke slot is a replicated load in the checked region.
+    // Verify the actual read-only names and callees, not just their call sites.
+    auto named = [&](size_t at, std::string_view name) {
+        return bloomUniformName(view, entry + at, read<uint32_t>(code + at), read<uint32_t>(code + at + 4), name);
+    };
+    const auto imports = bloomImports(view);
+    auto called = [&](size_t at, bool setter) {
+        return bloomScalarCallee(view, imports, entry + at, read<uint32_t>(code + at), setter);
+    };
+    if (!named(0x6c0, "uStrokeWidth") || !named(0x77c, "uInnerBlurRadius") ||
+        !called(0x6d4, false) || !called(0x6ec, true) ||
+        !called(0x790, false) || !called(0x7a8, true)) {
+        return {};
+    }
+    // Tail changes are independent only if they cannot re-enter a captured
+    // path after mutating its locals, or bind the same names a second time.
+    auto captured = [&](int64_t at) {
+        return std::any_of(live.begin(), live.end(), [at](Range r) { return at >= r.begin && at < r.end; });
+    };
+    for (size_t i = live.front().end; i < size; i += 4) {
+        if (captured(i)) continue;
+        const auto w = read<uint32_t>(code + i);
+        if ((w & 0xfffffc1fU) == 0xd61f0000U) return {};
+        unsigned bits;
+        uint32_t imm;
+        if ((w & 0xfc000000U) == 0x14000000U) {
+            bits = 26; imm = w & 0x3ffffffU;
+        } else if ((w & 0xff000010U) == 0x54000000U || (w & 0x7e000000U) == 0x34000000U) {
+            bits = 19; imm = (w >> 5) & 0x7ffffU;
+        } else if ((w & 0x7e000000U) == 0x36000000U) {
+            bits = 14; imm = (w >> 5) & 0x3fffU;
+        } else {
+            if (i + 8 <= size && (named(i, "uStrokeWidth") || named(i, "uInnerBlurRadius"))) return {};
+            continue;
+        }
+        const uint32_t sign = 1U << (bits - 1);
+        const int64_t target = static_cast<int64_t>(i) + (static_cast<int64_t>(imm ^ sign) - sign) * 4;
+        if (captured(target)) return {};
+    }
+    const unsigned stroke = ((read<uint32_t>(code + strokeLoad) >> 15) & 0x7fU) * 4;
+    const unsigned blur = ((read<uint32_t>(code + blurLoad) >> 10) & 0xfffU) * 4;
+    // The pair must fit before the four corner radii. Neither depth can alias
+    // the other scalar or its paired angle.
+    if (stroke + 8 > 84 || blur + 4 > 84 || (blur >= stroke && blur < stroke + 8)) {
+        return {};
+    }
+    return {static_cast<uint8_t>(stroke), static_cast<uint8_t>(blur)};
+}
+
 void verifyStructuralAbi(const ImageView& view, HwuiProfile& profile) {
     profile.glassCacheTunable = false;
 
@@ -826,12 +1092,16 @@ void verifyStructuralAbi(const ImageView& view, HwuiProfile& profile) {
     uint32_t bloomSize = 0;
     uint64_t bloomVaddr = 0;
     bool bloomOk = false;
+    profile.bloomDepthFields = {};
     if (!profile.bloomShader.empty() && hasCompatibleBloomShaderAnchors(profile.bloomShader) &&
         lookupRole(HwuiFunction::BloomDraw, bloomCode, bloomSize, bloomVaddr) &&
         bloomSize >= 64U && isHookableEntry(bloomCode, bloomSize)) {
         const auto bloomStruct = inspectFunction(bloomCode, bloomSize, bloomVaddr);
         bloomOk = bloomStruct.hasNonSpLdrX(0x10) && bloomStruct.hasNonSpLoad(0x54) &&
                   bloomStruct.hasNonSpLdrW(0x64);
+        if (bloomOk) {
+            profile.bloomDepthFields = bloomDepthBindings(view, bloomCode, bloomSize, bloomVaddr);
+        }
     }
     if (!bloomOk) {
         clearRole(profile, HwuiFunction::BloomDraw);

@@ -21,6 +21,13 @@ enum class HwuiFunction : std::uint8_t {
 constexpr auto kHwuiFunctionCount = static_cast<unsigned>(HwuiFunction::Count);
 constexpr std::size_t kHwuiBuildIdSize = 16;
 
+struct BloomDepthFields {
+    std::uint8_t strokeWidth = 0xff;
+    std::uint8_t innerBlurRadius = 0xff;
+
+    bool verified() const { return strokeWidth != 0xff && innerBlurRadius != 0xff; }
+};
+
 struct HwuiProfile {
     std::array<std::uintptr_t, kHwuiFunctionCount> code{};
     std::array<std::uint32_t, kHwuiFunctionCount> sizes{};
@@ -28,6 +35,7 @@ struct HwuiProfile {
     std::string_view match;
     bool glassHasOffscreen = true;
     bool glassCacheTunable = false;
+    BloomDepthFields bloomDepthFields;
 
     template<typename T = void*>
     T get(HwuiFunction function) const {
