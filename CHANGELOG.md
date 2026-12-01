@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.3 (16)
+
+- HWUI 在绘制连续圆角和胶囊时复用曲线计算结果。Material Bloom 会保留反复使用的形状，减少动画中相同着色器的重新编译。
+- 修正 MiGlass 窄边缘的抗锯齿覆盖。单次法线上传失败后，其他形状可以继续绘制，失败的形状稍后会重试。
+- WebUI 支持边到边显示，并适配状态栏和导航栏的安全区。
+- 本版处理 HWUI 绘制的内容。使用独立 Flutter/Impeller 引擎的 HyOS 界面继续使用宿主圆角。
+
 ## v0.3.2 (15)
 
 - **全 HyperOS 4 通用适配**：改用 `.dynsym` + `.gnu_debugdata`（内置 `xz-embedded` 解压）+ 指令级结构 ABI 校验，通杀不同机型、编译器选项（PAC / BTI / 栈保护）与 11/12 参数 `MiGlassFilter::drawImage` 重载；保留重定位感知指令指纹作为剥离固件兜底。
