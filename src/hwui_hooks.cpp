@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -150,6 +152,8 @@ uint64_t hashOutline(const Outline& outline) {
 struct PathCache {
     static constexpr size_t kSets = 16;
     static constexpr size_t kWays = 4;
+    static constexpr size_t kVolatileSlots = 4;
+    using Clock = std::chrono::steady_clock;
 
     struct Entry {
         uint64_t hash = 0;
@@ -158,13 +162,23 @@ struct PathCache {
         uint64_t lastUse = 0;
     };
 
+    struct VolatileEntry {
+        uint64_t hash = 0;
+        Outline outline{};
+        std::optional<SkPath> path;
+        Clock::time_point firstSeen{};
+        uint64_t lastUse = 0;
+    };
+
     struct RecentEntry {
         uint64_t hash = 0;
         Outline outline{};
+        Clock::time_point firstSeen{};
         bool valid = false;
     };
 
     std::array<std::array<Entry, kWays>, kSets> retained{};
+    std::array<VolatileEntry, kVolatileSlots> transient{};
     std::array<std::array<RecentEntry, kWays>, kSets> recent{};
     std::array<uint8_t, kSets> recentCursor{};
     uint64_t clock = 0;
@@ -192,6 +206,18 @@ PathCache& threadPathCache() {
 
 template<typename Draw>
 bool withContinuousPath(const Outline& outline, Draw draw) {
+    // Reject non-rounded rects before hashing or touching the path cache.
+    bool anyPositiveRadius = false;
+    for (const auto& r : outline.radii) {
+        if (r.x > 0.0f && r.y > 0.0f) {
+            anyPositiveRadius = true;
+            break;
+        }
+    }
+    if (!anyPositiveRadius) {
+        return false;
+    }
+
     const hyperround::HwuiTraceSection trace("HRC Continuous path");
     auto& cache = threadPathCache();
     const uint64_t hash = hashOutline(outline);
@@ -208,6 +234,27 @@ bool withContinuousPath(const Outline& outline, Draw draw) {
         }
     }
 
+    const auto now = PathCache::Clock::now();
+    constexpr auto kPromoteInterval = std::chrono::milliseconds(6);
+
+    // Closely spaced clip and draw calls can share the same volatile geometry.
+    bool promoteTransient = false;
+    for (auto& entry : cache.transient) {
+        if (entry.path && entry.hash == hash && sameOutline(entry.outline, outline)) {
+            if (now - entry.firstSeen < kPromoteInterval) {
+                entry.lastUse = ++cache.clock;
+                cache.report(true);
+                const SkPath path(*entry.path);
+                draw(path);
+                return true;
+            }
+            promoteTransient = true;
+            entry.path.reset();
+            entry.lastUse = 0;
+            break;
+        }
+    }
+
     hyperround::PathData data;
     {
         const hyperround::HwuiTraceSection geometryTrace("HRC Path geometry");
@@ -218,10 +265,14 @@ bool withContinuousPath(const Outline& outline, Draw draw) {
     cache.report(false);
 
     auto& recentSet = cache.recent[setIndex];
-    const bool seenBefore = std::any_of(recentSet.begin(), recentSet.end(), [&](const auto& seen) {
-        return seen.valid && seen.hash == hash && sameOutline(seen.outline, outline);
-    });
-    if (seenBefore) {
+    PathCache::RecentEntry* matchingRecent = nullptr;
+    for (auto& seen : recentSet) {
+        if (seen.valid && seen.hash == hash && sameOutline(seen.outline, outline)) {
+            matchingRecent = &seen;
+            break;
+        }
+    }
+    if (promoteTransient || (matchingRecent && now - matchingRecent->firstSeen >= kPromoteInterval)) {
         std::unique_ptr<SkPath> path(new (std::nothrow) SkPath(makeSkPath(data, false)));
         if (path) {
             auto entry = std::min_element(retainedSet.begin(), retainedSet.end(),
@@ -236,9 +287,20 @@ bool withContinuousPath(const Outline& outline, Draw draw) {
     }
 
     // Animated one-off sizes should not populate Skia's path cache.
-    const size_t slot = cache.recentCursor[setIndex]++ & (PathCache::kWays - 1);
-    recentSet[slot] = {hash, outline, true};
+    if (!matchingRecent) {
+        const size_t slot = cache.recentCursor[setIndex]++ & (PathCache::kWays - 1);
+        recentSet[slot] = {hash, outline, now, true};
+    }
+    auto volatileSlot = std::min_element(cache.transient.begin(), cache.transient.end(),
+                                         [](const auto& a, const auto& b) {
+        return a.lastUse < b.lastUse;
+    });
     const SkPath path = makeSkPath(data, true);
+    volatileSlot->path.emplace(path);
+    volatileSlot->hash = hash;
+    volatileSlot->outline = outline;
+    volatileSlot->firstSeen = matchingRecent ? matchingRecent->firstSeen : now;
+    volatileSlot->lastUse = ++cache.clock;
     draw(path);
     return true;
 }

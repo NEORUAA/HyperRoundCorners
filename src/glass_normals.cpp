@@ -220,8 +220,8 @@ struct LocalPaint {
     LocalPaint& operator=(const LocalPaint&) = delete;
 };
 
-// Process-wide GPU shader for exact analytic 3-cubic Kyant MiGlass normal fields.
-constexpr std::string_view kGlassNormalShader = R"(
+// Process-wide GPU shader pieces for exact analytic 3-cubic Kyant MiGlass normal fields.
+constexpr std::string_view kGlassNormalShaderPrefix = R"(
 uniform float4 uGeom;
 uniform float4 uBounds;
 uniform float4 uP3P6;
@@ -244,7 +244,9 @@ float hrOptDepth(float d, float edge, float power) {
     float sm = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
     return 1.0 - pow(clamp(2.0 - 2.0 * sm, 0.0, 1.0), power);
 }
+)";
 
+constexpr std::string_view kGlassNormalProjections = R"(
 float4 hrProjC0(float2 p, float x3, float4 cy) {
     float y0 = cy.w;
     float y3 = cy.x + cy.y + cy.z + cy.w;
@@ -376,7 +378,9 @@ float4 hrProjC1(float2 p, float4 cx, float4 cy) {
     float sgn = (d1.x * off.y - d1.y * off.x) >= 0.0 ? 1.0 : -1.0;
     return float4(sq, off.x, off.y, sgn);
 }
+)";
 
+constexpr std::string_view kGlassNormalMainPrefix = R"(
 half4 main(float2 grid) {
     float2 pixel = min(grid, uGeom.xy);
     float sat = uBounds.w;
@@ -404,28 +408,35 @@ half4 main(float2 grid) {
     float closest = dist * dist;
     float2 outside = max(pixel - float2(topT, leftT), 0.0);
     if (dot(outside, outside) < min(closest, flatDistance * flatDistance)) {
+)";
+
+constexpr std::string_view kGlassNormalSingleSeg = R"(
         float4 best;
-        if (uBounds.z > 0.5) {
-            float s3 = dot(pixel - uP3P6.xy, float2(0.38268343, -0.92387953));
-            float s6 = dot(pixel - uP3P6.zw, float2(0.92387953, -0.38268343));
-            if (s3 <= 0.0) {
-                best = hrProjC0(pixel, uP3P6.x, uC0Y);
-            } else if (s6 >= 0.0) {
-                best = hrProjC2(pixel, uP3P6.w, uC2X);
-            } else {
-                best = hrProjC1(pixel, uC1X, uC1Y);
-            }
-        } else {
+        float s3 = dot(pixel - uP3P6.xy, float2(0.38268343, -0.92387953));
+        float s6 = dot(pixel - uP3P6.zw, float2(0.92387953, -0.38268343));
+        if (s3 <= 0.0) {
             best = hrProjC0(pixel, uP3P6.x, uC0Y);
-            float4 c1 = hrProjC1(pixel, uC1X, uC1Y);
-            if (c1.x < best.x) {
-                best = c1;
-            }
-            float4 c2 = hrProjC2(pixel, uP3P6.w, uC2X);
-            if (c2.x < best.x) {
-                best = c2;
-            }
+        } else if (s6 >= 0.0) {
+            best = hrProjC2(pixel, uP3P6.w, uC2X);
+        } else {
+            best = hrProjC1(pixel, uC1X, uC1Y);
         }
+)";
+
+constexpr std::string_view kGlassNormalMultiSeg = R"(
+        float4 best;
+        best = hrProjC0(pixel, uP3P6.x, uC0Y);
+        float4 c1 = hrProjC1(pixel, uC1X, uC1Y);
+        if (c1.x < best.x) {
+            best = c1;
+        }
+        float4 c2 = hrProjC2(pixel, uP3P6.w, uC2X);
+        if (c2.x < best.x) {
+            best = c2;
+        }
+)";
+
+constexpr std::string_view kGlassNormalShaderSuffix = R"(
         if (best.x < closest) {
             float len = sqrt(best.x);
             dist = best.w * len;
@@ -630,12 +641,32 @@ Float4Uniform inwardChordPlane(Point a, Point b, float flatDistance) {
     return {nx, ny, a.x * nx + a.y * ny + flatDistance, 0.0f};
 }
 
-const void* glassNormalEffect() {
-    static std::once_flag once;
-    static const void* effect = nullptr;
-    std::call_once(once, [] {
+const void* glassNormalEffect(bool singleSegment) {
+    struct Variant {
+        std::once_flag once;
+        const void* effect = nullptr;
+    };
+    static std::array<Variant, 2> variants;
+    auto& slot = variants[singleSegment ? 1 : 0];
+    std::call_once(slot.once, [&] {
+        const auto mid = singleSegment ? kGlassNormalSingleSeg : kGlassNormalMultiSeg;
+        const std::array pieces{kGlassNormalShaderPrefix, kGlassNormalProjections,
+                                kGlassNormalMainPrefix, mid, kGlassNormalShaderSuffix};
+        std::size_t length = 0;
+        for (const auto piece : pieces) {
+            length += piece.size();
+        }
+        std::unique_ptr<char[]> source(new (std::nothrow) char[length]);
+        if (!source) {
+            return;
+        }
+        char* next = source.get();
+        for (const auto piece : pieces) {
+            std::memcpy(next, piece.data(), piece.size());
+            next += piece.size();
+        }
         void* skString = nullptr;
-        makeString(&skString, kGlassNormalShader.data(), kGlassNormalShader.size());
+        makeString(&skString, source.get(), length);
         auto result = makeShaderEffect(&skString);
         destroyString(&skString);
         if (!result.effect) {
@@ -654,9 +685,9 @@ const void* glassNormalEffect() {
             return;
         }
         permanent->effect = std::exchange(result.effect, nullptr);
-        effect = permanent->effect;
+        slot.effect = permanent->effect;
     });
-    return effect;
+    return slot.effect;
 }
 
 bool drawNormalGpu(SkCanvas* canvas, const NormalWrite& request) {
@@ -666,21 +697,22 @@ bool drawNormalGpu(SkCanvas* canvas, const NormalWrite& request) {
         (retryAfter != Clock::time_point{} && Clock::now() < retryAfter)) {
         return false;
     }
-    const void* effect = glassNormalEffect();
+    const auto& g = request.geometry;
+    const float sat = kDepthSaturation * request.edge;
+    // Depth can saturate before the half-pixel coverage ramp has finished.
+    const float flatDistance = std::max(sat, 0.5f);
+    const bool singleSegment = flatDistance < kSingleCubicGuard * g.radius;
+    const void* effect = glassNormalEffect(singleSegment);
     if (!effect) {
         return false;
     }
-    const auto& g = request.geometry;
     std::array<Point, 10> tl;
     if (!buildTopLeftCorner(g.halfWidth, g.halfHeight, g.radius, tl)) {
         return false;
     }
-    const float sat = kDepthSaturation * request.edge;
-    // Depth can saturate before the half-pixel coverage ramp has finished.
-    const float flatDistance = std::max(sat, 0.5f);
     const NormalUniforms uniforms{
         {g.halfWidth, g.halfHeight, request.edge, request.power},
-        {tl[9].x, tl[0].y, flatDistance < kSingleCubicGuard * g.radius ? 1.0f : 0.0f, sat},
+        {tl[9].x, tl[0].y, singleSegment ? 1.0f : 0.0f, sat},
         {tl[3].x, tl[3].y, tl[6].x, tl[6].y},
         cubicPolynomial(tl[0].y, tl[1].y, tl[2].y, tl[3].y),
         cubicPolynomial(tl[6].x, tl[7].x, tl[8].x, tl[9].x),

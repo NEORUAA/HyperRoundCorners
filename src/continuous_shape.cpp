@@ -11,10 +11,20 @@
 namespace hyperround {
 namespace {
 
-constexpr double kSqrt2 = 1.4142135623730951;
 constexpr double kInvSqrt2 = 0.7071067811865476;
-constexpr double kTheta = 0.39269908169872414;
 constexpr double kExtension = 2.0 / 3.0;
+// Exact trigonometric and Kyant G2 cubic/quartic constants for theta = pi / 8.
+constexpr double kCos = 0.9238795325112867;
+constexpr double kSin = 0.3826834323650898;
+constexpr double kCot = 2.4142135623730951;
+constexpr double kInvSin3 = 1.5 / (kSin * kSin * kSin);
+constexpr double kG = kInvSqrt2; // cos^2(pi/8) - sin^2(pi/8) = cos(pi/4) = 1/sqrt(2)
+constexpr double kCubicB = -2.4007241026262718;
+constexpr double kCubicC0 = 1.9103108419838386;
+constexpr double kCubicCSlope = -0.017459426695964141;
+constexpr double kCubicD = -0.50942685043936553;
+constexpr double kCurvature0 = 0.9985192378051366;
+constexpr double kCurvatureSlope = 0.1062310957941010;
 
 constexpr std::uint8_t kMove = 0;
 constexpr std::uint8_t kLine = 1;
@@ -28,29 +38,37 @@ struct DoublePoint {
 
 using Corner = std::array<DoublePoint, 10>;
 
-double solveCubicSingle(double a, double b, double c, double d) {
-    const double f = (3.0 * c / a - b * b / (a * a)) / 3.0;
-    const double g = (2.0 * b * b * b / (a * a * a) - 9.0 * b * c / (a * a)
-                      + 27.0 * d / a) / 27.0;
-    const double h = std::max(0.0, g * g / 4.0 + f * f * f / 27.0);
-    const double sqrtH = std::sqrt(h);
-    return std::cbrt(-g / 2.0 + sqrtH) + std::cbrt(-g / 2.0 - sqrtH) - b / (3.0 * a);
+double solveCurvature(double fraction) {
+    // Interpolate the endpoint roots, then refine the normalized cubic.
+    const double c1 = kCubicC0 + kCubicCSlope * fraction;
+    double k = kCurvature0 + kCurvatureSlope * fraction;
+    for (int i = 0; i < 4; ++i) {
+        const double fk = ((k + kCubicB) * k + c1) * k + kCubicD;
+        const double dfk = (3.0 * k + 2.0 * kCubicB) * k + c1;
+        k -= fk / dfk;
+    }
+    return k;
 }
 
-double solveDepressedQuarticSingle(double p, double q, double r) {
-    const double b = -p / 2.0;
-    const double c = -r;
-    const double d = r * p / 2.0 - q * q / 8.0;
-    const double f = (3.0 * c - b * b) / 3.0;
-    const double g = (2.0 * b * b * b - 9.0 * b * c + 27.0 * d) / 27.0;
-    const double radius = std::sqrt(std::max(0.0, -f * f * f / 27.0));
-    const double cosArg = radius > 0.0 ? std::clamp(-g / (2.0 * radius), -1.0, 1.0) : 0.0;
-    const double phi = std::acos(cosArg);
-    const double y = 2.0 * std::sqrt(std::max(0.0, -f / 3.0)) * std::cos(phi / 3.0);
-    const double z = y - b / 3.0;
-    const double u = std::sqrt(std::max(0.0, 2.0 * z - p));
-    const double inner = u > 0.0 ? std::max(0.0, u * u - 4.0 * (z + q / (2.0 * u))) : 0.0;
-    return (u - std::sqrt(inner)) / 2.0;
+double solveDepressedQuartic(double p, double q, double r, double horizontal, double vertical) {
+    // The initial estimate is fitted to the root for horizontal >= vertical.
+    double x = 0.26550793 - 0.03339929 * horizontal + 0.00786845 * vertical;
+    for (int i = 0; i < 3; ++i) {
+        const double x2 = x * x;
+        const double fx = (x2 + p) * x2 + q * x + r;
+        const double dfx = (4.0 * x2 + 2.0 * p) * x + q;
+        x -= fx / dfx;
+    }
+    return x;
+}
+
+Corner mirrorCorner(const Corner& source) {
+    Corner mirrored;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        const auto& pt = source[source.size() - 1 - i];
+        mirrored[i] = {1.0 - pt.y, 1.0 - pt.x};
+    }
+    return mirrored;
 }
 
 class CornerBuilder {
@@ -74,12 +92,20 @@ public:
         };
         struct DynamicCache {
             std::array<DynamicEntry, 16> entries{};
+            std::size_t lastHit = 0;
             uint64_t clock = 0;
         };
         static thread_local DynamicCache dynamic;
-        for (auto& entry : dynamic.entries) {
+        auto& recent = dynamic.entries[dynamic.lastHit];
+        if (recent.horizontal == horizontal && recent.vertical == vertical) {
+            recent.lastUse = ++dynamic.clock;
+            return recent.corner;
+        }
+        for (std::size_t i = 0; i < dynamic.entries.size(); ++i) {
+            auto& entry = dynamic.entries[i];
             if (entry.horizontal == horizontal && entry.vertical == vertical) {
                 entry.lastUse = ++dynamic.clock;
+                dynamic.lastHit = i;
                 return entry.corner;
             }
         }
@@ -88,6 +114,7 @@ public:
                                            return a.lastUse < b.lastUse;
                                        });
         *victim = {horizontal, vertical, ++dynamic.clock, build(horizontal, vertical)};
+        dynamic.lastHit = static_cast<std::size_t>(victim - dynamic.entries.begin());
         return victim->corner;
     }
 
@@ -102,14 +129,14 @@ private:
 
     Half buildHalf(double fraction) const {
         const double extension = kExtension * fraction;
-        const double curvature = solveCubicSingle(
-            mK3, mK2, mK1 + 8.0 * (-extension) * mSin3 * mSin, mK0);
+        const double curvature = solveCurvature(fraction);
+        const double invCurvature = 1.0 / curvature;
         const DoublePoint end{
-            kInvSqrt2 + (-kInvSqrt2 + mSin) / curvature,
-            1.0 - kInvSqrt2 + (kInvSqrt2 - mCos) / curvature,
+            kInvSqrt2 + (-kInvSqrt2 + kSin) * invCurvature,
+            1.0 - kInvSqrt2 + (kInvSqrt2 - kCos) * invCurvature,
         };
-        const double x2 = end.x - end.y * mCot;
-        const double x1 = x2 - 1.5 * curvature * end.y * end.y / mSin3;
+        const double x2 = end.x - end.y * kCot;
+        const double x1 = x2 - kInvSin3 * curvature * end.y * end.y;
         return {curvature, -extension, x1, x2, end};
     }
 
@@ -121,6 +148,9 @@ private:
     }
 
     Corner build(double horizontal, double vertical) const {
+        if (horizontal < vertical) {
+            return mirrorCorner(build(vertical, horizontal));
+        }
         const Half start = half(horizontal);
         const bool symmetric = horizontal == vertical;
         const Half finish = symmetric ? start : half(vertical);
@@ -129,55 +159,37 @@ private:
 
         // Match the curvature of both side cubics at the central cubic's endpoints.
         const double a = 1.5 * start.curvature;
-        const double g = mCos2 - mSin2;
         const double dx = p6.x - p3.x;
         const double dy = p6.y - p3.y;
-        const double c = -(mCos * dy - mSin * dx);
+        const double c = -(kCos * dy - kSin * dx);
         double lambda3;
         double lambda6;
         if (symmetric) {
-            lambda3 = (-g + std::sqrt(g * g - 4.0 * a * c)) / (2.0 * a);
+            lambda3 = (-kG + std::sqrt(kG * kG - 4.0 * a * c)) / (2.0 * a);
             lambda6 = lambda3;
         } else {
             const double b = 1.5 * finish.curvature;
-            const double d = mSin * dy - mCos * dx;
+            const double d = kSin * dy - kCos * dx;
+            const double invAB2 = 1.0 / (a * b * b);
             const double p = 2.0 * (d / b);
-            const double q = g * g * g / (a * b * b);
-            const double r = (a * d * d + c * g * g) / (a * b * b);
-            lambda6 = solveDepressedQuarticSingle(p, q, r);
-            lambda3 = (-d - b * lambda6 * lambda6) / g;
+            const double q = (kG * kG * kG) * invAB2;
+            const double r = (a * d * d + c * kG * kG) * invAB2;
+            lambda6 = solveDepressedQuartic(p, q, r, horizontal, vertical);
+            lambda3 = (-d - b * lambda6 * lambda6) / kG;
         }
 
         return {{{start.x0, 0.0},
                  {start.x1, 0.0},
                  {start.x2, 0.0},
                  p3,
-                 {p3.x + lambda3 * mCos, p3.y + lambda3 * mSin},
-                 {p6.x - lambda6 * mSin, p6.y - lambda6 * mCos},
+                 {p3.x + lambda3 * kCos, p3.y + lambda3 * kSin},
+                 {p6.x - lambda6 * kSin, p6.y - lambda6 * kCos},
                  p6,
                  {1.0, 1.0 - finish.x2},
                  {1.0, 1.0 - finish.x1},
                  {1.0, 1.0 - finish.x0}}};
     }
 
-    const double mCos = std::cos(kTheta);
-    const double mSin = std::sin(kTheta);
-    const double mCot = 1.0 / std::tan(kTheta);
-    const double mCos2 = mCos * mCos;
-    const double mSin2 = mSin * mSin;
-    const double mCos3 = mCos2 * mCos;
-    const double mSin3 = mSin2 * mSin;
-    const double mK0 = 27.0 * (kSqrt2 - 6.0 * mCos + 6.0 * kSqrt2 * mCos2 - 4.0 * mCos3) * mCot
-        + 2.0 * mSin * (-9.0 + 2.0 * (kSqrt2 - 2.0 * mSin) * mSin3
-                        + 2.0 * kSqrt2 * mCos * (9.0 + mSin2)
-                        - 2.0 * mCos2 * (9.0 + 2.0 * mSin2));
-    const double mK1 = -81.0 * (-2.0 + kSqrt2 + 4.0 * (-1.0 + kSqrt2) * mCos
-                              + 2.0 * (-2.0 + kSqrt2) * mCos2) * mCot
-        - 4.0 * mSin * (-9.0 + 9.0 * kSqrt2 + kSqrt2 * mSin3
-                        + (-2.0 + kSqrt2) * mCos * (9.0 + mSin2));
-    const double mK2 = 9.0 * (9.0 * (-4.0 + 3.0 * kSqrt2 + (-6.0 + 4.0 * kSqrt2) * mCos) * mCot
-                             + (-6.0 + 4.0 * kSqrt2) * mSin);
-    const double mK3 = 27.0 * (10.0 - 7.0 * kSqrt2) * mCot;
     const std::array<Half, 2> mEndpointHalves;
     const std::array<Corner, 4> mCache;
 };

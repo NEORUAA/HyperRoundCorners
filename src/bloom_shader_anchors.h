@@ -44,10 +44,32 @@ inline constexpr std::string_view kStockNormalLines =
     "            float sdf = roundedBoxSDF(xy, uHalfView, originRadius);\n"
     "            vec3 n = getNormal(fragcoord, sdf, R);";
 
+inline std::size_t findShaderLine(std::string_view source, std::string_view line,
+                                  std::size_t start = 0) {
+    if (start > source.size() || line.size() > source.size() - start) {
+        return std::string_view::npos;
+    }
+    const auto indent = line.find_first_not_of(' ');
+    if (indent == 0 || indent == std::string_view::npos) {
+        return source.find(line, start);
+    }
+    // Match the token before checking indentation so every space in a shader
+    // does not start a full comparison against an indented declaration.
+    const auto token = line.substr(indent);
+    const auto spaces = line.substr(0, indent);
+    for (auto pos = source.find(token, start + indent); pos != std::string_view::npos;
+         pos = source.find(token, pos + 1)) {
+        if (source.substr(pos - indent, indent) == spaces) {
+            return pos - indent;
+        }
+    }
+    return std::string_view::npos;
+}
+
 inline bool containsUnique(std::string_view haystack, std::string_view needle) {
-    const auto pos = haystack.find(needle);
+    const auto pos = findShaderLine(haystack, needle);
     return pos != std::string_view::npos &&
-           haystack.find(needle, pos + needle.size()) == std::string_view::npos;
+           findShaderLine(haystack, needle, pos + needle.size()) == std::string_view::npos;
 }
 
 inline bool hasCompatibleBloomShaderAnchors(std::string_view shader) {
