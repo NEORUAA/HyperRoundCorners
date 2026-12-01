@@ -87,6 +87,76 @@ struct CachedEffect {
     std::uint64_t accessed = 0;
 };
 
+class ShapeEffects {
+public:
+    Effect find(const Shape& shape) {
+        const auto end = slots_.begin() + kInitialCapacity + repeatedCount_;
+        const auto slot = std::find_if(slots_.begin(), end, [&](const auto& entry) {
+            return entry.shader && entry.shape == shape;
+        });
+        if (slot == end) {
+            return {};
+        }
+        slot->accessed = ++clock_;
+        return slot->shader;
+    }
+
+    std::array<Effect, 2> insert(const Shape& shape, const Effect& effect) {
+        std::array<Effect, 2> retired;
+        const auto repeated = slots_.begin() + kInitialCapacity;
+        auto previous = std::find(evicted_.begin(), evicted_.end(), shape);
+        const bool recompiled = previous != evicted_.end();
+        auto slot = slots_.begin();
+        if (recompiled) {
+            *previous = {};
+            slot = repeatedCount_ < kInitialCapacity ? repeated + repeatedCount_++
+                                                     : oldest(repeated, slots_.end());
+        } else {
+            // A burst of new animation sizes can only occupy the original 12 slots.
+            slot = oldest(slots_.begin(), repeated);
+            if (repeatedCount_) {
+                auto stale = oldest(repeated, repeated + repeatedCount_);
+                if (clock_ - stale->accessed >= slots_.size()) {
+                    remember(stale->shape);
+                    retired[1] = std::move(stale->shader);
+                    const auto last = repeated + --repeatedCount_;
+                    if (last != stale) {
+                        *stale = std::move(*last);
+                    }
+                }
+            }
+        }
+        if (slot->shader) {
+            remember(slot->shape);
+        }
+        if (hyperround::hwuiDiagnosticsEnabled()) {
+            __android_log_print(ANDROID_LOG_DEBUG, kLogTag,
+                                "Bloom shape %d/%d: %s, capacity=%zu",
+                                shape.longExtension, shape.shortExtension,
+                                recompiled ? "recompiled" : "compiled", kInitialCapacity + repeatedCount_);
+        }
+        retired[0] = std::move(slot->shader);
+        *slot = {shape, effect, ++clock_};
+        return retired;
+    }
+
+private:
+    static constexpr std::size_t kInitialCapacity = 12;
+    using Slots = std::array<CachedEffect, 2 * kInitialCapacity>;
+    static Slots::iterator oldest(Slots::iterator begin, Slots::iterator end) {
+        return std::min_element(begin, end, [](const auto& a, const auto& b) { return a.accessed < b.accessed; });
+    }
+    void remember(const Shape& shape) {
+        evicted_[nextEviction_] = shape;
+        nextEviction_ = (nextEviction_ + 1) % evicted_.size();
+    }
+    Slots slots_{};
+    std::array<Shape, kInitialCapacity> evicted_{}; // (0, 0) never reaches the cache.
+    std::size_t repeatedCount_ = 0;
+    std::size_t nextEviction_ = 0;
+    std::uint64_t clock_ = 0;
+};
+
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 using namespace std::chrono_literals;
@@ -198,23 +268,26 @@ float3 hrBloomEdge(float2 pixel, float2 halfView, float radius, float effectDept
                 dot(p, hrN2.xy) - hrN2.z) <= -inset) {
             return float3(-effectDepth, 0.0, 1.0);
         }
-        float4 best;
+        // A negative index tests all three segments in their original tie order.
+        // Sharing the projection sites keeps Skia from inlining the four-step
+        // solver twice for each segment when it compiles an animated shape.
+        int segment = -1;
         if (inset < 0.60) {
             float s3 = dot(p - hrP3, float2(0.92387953, -0.38268343));
             float s6 = dot(p - hrP6, float2(0.38268343, -0.92387953));
-            if (s3 <= 0.0) {
-                best = hrBloomProject(p, hrC0X, hrC0Y, hrP0, hrP3, hrInv0);
-            } else if (s6 >= 0.0) {
-                best = hrBloomProject(p, hrC2X, hrC2Y, hrP6, hrP9, hrInv2);
-            } else {
-                best = hrBloomProject(p, hrC1X, hrC1Y, hrP3, hrP6, hrInv1);
-            }
-        } else {
+            segment = s3 <= 0.0 ? 0 : (s6 >= 0.0 ? 2 : 1);
+        }
+        float4 best = float4(1e30, 0.0, 0.0, 0.0);
+        if (segment <= 0) {
             best = hrBloomProject(p, hrC0X, hrC0Y, hrP0, hrP3, hrInv0);
+        }
+        if (segment < 0 || segment == 1) {
             float4 c1 = hrBloomProject(p, hrC1X, hrC1Y, hrP3, hrP6, hrInv1);
             if (c1.x < best.x) {
                 best = c1;
             }
+        }
+        if (segment < 0 || segment == 2) {
             float4 c2 = hrBloomProject(p, hrC2X, hrC2Y, hrP6, hrP9, hrInv2);
             if (c2.x < best.x) {
                 best = c2;
@@ -266,6 +339,19 @@ constexpr std::string_view kNewNormalLines =
     "            vec3 n = hrContinuous ? hrBloomLightNormal(hrEdge, uInnerBlurRadius) :\n"
     "                getNormal(fragcoord, roundedBoxSDF(xy, uHalfView, originRadius), R);";
 
+// bloomEffect admits positive, finite view dimensions and four equal positive radii.
+constexpr std::string_view kReferenceMask = R"(            float hrRadius = min(originRadius, min(uHalfView.x, uHalfView.y));
+            float hrEffectDepth = max(1.0, max(uStrokeWidth, uInnerBlurRadius));
+            float3 hrEdge = hrBloomEdge(fragcoord, uHalfView, hrRadius, hrEffectDepth);
+            if (hrEdge.x >= 0.0) {
+                return half4(0.0);
+            }
+            if (hrEdge.x <= -hrEffectDepth && blurBg.a == 1.0) {
+                return clamp(blurBg, 0.0, 1.0);
+            }
+            outMask = smoothstep(0.0, -1.0, hrEdge.x);
+            strokeAlpha = smoothstep(-uStrokeWidth, -uStrokeWidth + 1.0, hrEdge.x);)";
+
 bool replaceUnique(std::string& source, std::string_view from, std::string_view to) {
     const auto position = source.find(from);
     if (position == std::string::npos || source.find(from, position + from.size()) != std::string::npos) {
@@ -303,7 +389,46 @@ bool appendCubicConsts(std::string& out, int id, Point p0, Point p1, Point p2, P
            appendFormatted(out, "const float hrInv%d = %.9f;\n", id, 1.0f / chLenSq);
 }
 
+std::string buildShaderBody(std::string_view stock) {
+    std::string body(kDistanceShader);
+    body.append(stock);
+    const bool reference = hyperround::isReferenceBloomShader(stock);
+    if (!replaceUnique(body, kStockMaskTexDecl, "") ||
+        !replaceUnique(body, kStockInterpDecls, "") ||
+        !replaceUnique(body, kStockGetMaskAlpha, "") ||
+        !replaceUnique(body, kStockMaskBlock, reference ? kReferenceMask : kNewMaskBlock) ||
+        !replaceUnique(body, kStockNormalLines, reference
+            ? "            vec3 n = hrBloomLightNormal(hrEdge, uInnerBlurRadius);" : kNewNormalLines)) {
+        return {};
+    }
+    if (reference) {
+        // The reference material uses a solid stroke. Its gradient and the OEM
+        // SDF/lighting helpers have no callers after installing the continuous mask.
+        constexpr std::array<std::string_view, 4> boundaries{
+            "        const mat4 color_stops =", "        half4 blend(half4 src, half4 dst) {",
+            "        half4 gradient(in half t) {", "        half4 main(vec2 fragcoord) {"
+        };
+        std::array<std::size_t, boundaries.size()> positions;
+        for (std::size_t i = 0; i < boundaries.size(); ++i) {
+            const auto boundary = boundaries[i];
+            const auto pos = body.find(boundary);
+            if (pos == std::string::npos || (i > 0 && pos <= positions[i - 1]) ||
+                body.find(boundary, pos + boundary.size()) != std::string::npos) {
+                return body;
+            }
+            positions[i] = pos;
+        }
+        body.erase(positions[2], positions[3] - positions[2]);
+        body.erase(positions[0], positions[1] - positions[0]);
+    }
+    return body;
+}
+
 std::string shaderSource(const Shape& shape) {
+    static const std::string body = buildShaderBody(stockShader);
+    if (body.empty()) {
+        return {};
+    }
     constexpr Point radius{1.0f, 1.0f};
     const float width = 2.0f * (1.0f + static_cast<float>(shape.longExtension) / kExtensionSteps);
     const float height = 2.0f * (1.0f + static_cast<float>(shape.shortExtension) / kExtensionSteps);
@@ -320,7 +445,7 @@ std::string shaderSource(const Shape& shape) {
     }
 
     std::string overlay;
-    overlay.reserve(stockShader.size() + kDistanceShader.size() + 1600);
+    overlay.reserve(body.size() + 2000);
     if (!appendFormatted(overlay, "const float2 hrP0 = float2(%.9f, %.9f);\n", pts[0].x, pts[0].y) ||
         !appendFormatted(overlay, "const float2 hrP3 = float2(%.9f, %.9f);\n", pts[3].x, pts[3].y) ||
         !appendFormatted(overlay, "const float2 hrP6 = float2(%.9f, %.9f);\n", pts[6].x, pts[6].y) ||
@@ -330,15 +455,7 @@ std::string shaderSource(const Shape& shape) {
         !appendCubicConsts(overlay, 2, pts[6], pts[7], pts[8], pts[9])) {
         return {};
     }
-    overlay.append(kDistanceShader);
-    overlay.append(stockShader);
-    if (!replaceUnique(overlay, kStockMaskTexDecl, "") ||
-        !replaceUnique(overlay, kStockInterpDecls, "") ||
-        !replaceUnique(overlay, kStockGetMaskAlpha, "") ||
-        !replaceUnique(overlay, kStockMaskBlock, kNewMaskBlock) ||
-        !replaceUnique(overlay, kStockNormalLines, kNewNormalLines)) {
-        return {};
-    }
+    overlay.append(body);
     return overlay;
 }
 
@@ -392,9 +509,8 @@ ResolvedEffect findBloomEffect(const Shape& shape) {
     static std::mutex mutex;
     static Effect longCapsule;
     static Effect roundedRectangle;
-    static std::array<CachedEffect, 12> effects;
+    static ShapeEffects effects;
     static ColdShapes coldShapes;
-    static std::uint64_t clock = 0;
     static bool compileFailed = false;
     static bool compiling = false;
     std::unique_lock lock(mutex);
@@ -414,12 +530,8 @@ ResolvedEffect findBloomEffect(const Shape& shape) {
         return {(*canonical)->effect, {}};
     }
     if (!canonical) {
-        const auto found = std::find_if(effects.begin(), effects.end(), [&](const auto& entry) {
-            return entry.accessed != 0 && entry.shape == shape;
-        });
-        if (found != effects.end()) {
-            found->accessed = ++clock;
-            return {found->shader->effect, found->shader};
+        if (auto effect = effects.find(shape)) {
+            return {effect->effect, std::move(effect)};
         }
     }
 
@@ -442,11 +554,8 @@ ResolvedEffect findBloomEffect(const Shape& shape) {
         return {effect->effect, {}};
     }
 
-    const auto oldest = std::min_element(effects.begin(), effects.end(), [](const auto& x,
-                                                                           const auto& y) {
-        return x.accessed < y.accessed;
-    });
-    *oldest = {shape, effect, ++clock};
+    auto retired = effects.insert(shape, effect);
+    lock.unlock(); // Release the evicted Skia program outside the cache lock.
     return {effect->effect, effect};
 }
 

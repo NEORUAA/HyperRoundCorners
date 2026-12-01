@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -152,9 +154,9 @@ struct alignas(16) NormalUniforms {
     Float4Uniform c2x;     // C2 x(t) Horner: cx3, cx2, cx1, cx0  (y(t) = P6.y * (1-t)^3)
     Float4Uniform c1x;     // C1 x(t) Horner: cx3, cx2, cx1, cx0
     Float4Uniform c1y;     // C1 y(t) Horner: cy3, cy2, cy1, cy0
-    Float4Uniform chord0;  // P0->P3 inward unit normal (nx, ny), dot(P0, n) + sat, 0
-    Float4Uniform chord1;  // P3->P6 inward unit normal (nx, ny), dot(P3, n) + sat, 0
-    Float4Uniform chord2;  // P6->P9 inward unit normal (nx, ny), dot(P6, n) + sat, 0
+    Float4Uniform chord0;  // P0->P3 inward unit normal (nx, ny), dot(P0, n) + flatDistance, 0
+    Float4Uniform chord1;  // P3->P6 inward unit normal (nx, ny), dot(P3, n) + flatDistance, 0
+    Float4Uniform chord2;  // P6->P9 inward unit normal (nx, ny), dot(P6, n) + flatDistance, 0
 };
 static_assert(sizeof(NormalUniforms) == 160);
 
@@ -195,7 +197,6 @@ CanvasDrawPaint canvasDrawPaint;
 bool gpuPathAvailable;
 bool cacheTuningVerified;
 std::atomic<bool> glassHooksActive;
-std::atomic<bool> normalUploadFailed;
 std::atomic<bool> gpuShaderFailed;
 std::atomic<unsigned> uploadReports;
 std::atomic<unsigned> traceReports;
@@ -379,7 +380,8 @@ float4 hrProjC1(float2 p, float4 cx, float4 cy) {
 half4 main(float2 grid) {
     float2 pixel = min(grid, uGeom.xy);
     float sat = uBounds.w;
-    if (pixel.x >= sat && pixel.y >= sat &&
+    float flatDistance = max(sat, 0.5);
+    if (pixel.x >= flatDistance && pixel.y >= flatDistance &&
         dot(pixel, uChord0.xy) >= uChord0.z &&
         dot(pixel, uChord1.xy) >= uChord1.z &&
         dot(pixel, uChord2.xy) >= uChord2.z) {
@@ -401,7 +403,7 @@ half4 main(float2 grid) {
 
     float closest = dist * dist;
     float2 outside = max(pixel - float2(topT, leftT), 0.0);
-    if (dot(outside, outside) < min(closest, sat * sat)) {
+    if (dot(outside, outside) < min(closest, flatDistance * flatDistance)) {
         float4 best;
         if (uBounds.z > 0.5) {
             float s3 = dot(pixel - uP3P6.xy, float2(0.38268343, -0.92387953));
@@ -486,8 +488,91 @@ struct NormalWrite {
     float edge;
     float power;
     bool failed = false;
+    bool usedGpu = false;
 };
 
+// Both the generation and the optical power must fit in the last exact-match
+// word. The stock power is at most 1000. Geometry and allocation size stay intact.
+constexpr int kGenerationStride = 1024;
+constexpr unsigned kMaxGeneration = std::numeric_limits<int>::max() / kGenerationStride;
+std::atomic<unsigned>& normalGeneration(const NormalKey& key) {
+    static std::array<std::atomic<unsigned>, 64> generations{};
+    // A failure only invalidates keys in the same bucket. Keep the generation
+    // tag itself out of this hash so both lookup and upload select the same one.
+    const auto geometry = static_cast<unsigned>(key.circle);
+    return generations[(geometry ^ (geometry >> 16) ^ key.radius ^ key.edgeTenths) % generations.size()];
+}
+
+struct FailedContext {
+    void* context = nullptr;
+    NormalKey key{};
+    bool multipleKeys = false;
+    std::chrono::steady_clock::time_point retryAfter{};
+};
+
+class NormalBackoff {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    bool blocks(void* context, const NormalKey& key) {
+        if (!count_) {
+            return false;
+        }
+        if (retryAllAfter_ != Clock::time_point{}) {
+            if (Clock::now() < retryAllAfter_) {
+                return true;
+            }
+            count_ = 0;
+            retryAllAfter_ = {};
+            return false;
+        }
+        const auto entry = find(context);
+        return entry && (entry->multipleKeys || entry->key == key) && Clock::now() < entry->retryAfter;
+    }
+
+    void failed(void* context, const NormalKey& key, Clock::time_point now) {
+        const auto deadline = now + std::chrono::seconds(1);
+        auto entry = find(context);
+        if (!entry) {
+            if (count_ < entries_.size()) {
+                entry = &entries_[count_++];
+            } else {
+                entry = &*std::min_element(entries_.begin(), entries_.end(),
+                    [](const auto& a, const auto& b) { return a.retryAfter < b.retryAfter; });
+                if (entry->retryAfter > now) {
+                    // All four contexts failed during this second. Prevent an
+                    // incompatible backend cycling through contexts every frame.
+                    retryAllAfter_ = deadline;
+                    return;
+                }
+            }
+        }
+        const bool multiple = entry->context == context && entry->retryAfter > now && entry->key != key;
+        *entry = {context, key, multiple, deadline};
+    }
+
+    void succeeded(void* context, const NormalKey& key) {
+        if (auto entry = find(context); entry && (entry->multipleKeys || entry->key == key)) {
+            *entry = entries_[--count_];
+        }
+    }
+
+private:
+    FailedContext* find(void* context) {
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (entries_[i].context == context) {
+                return &entries_[i];
+            }
+        }
+        return nullptr;
+    }
+
+    std::array<FailedContext, 4> entries_{};
+    std::size_t count_ = 0;
+    Clock::time_point retryAllAfter_{};
+};
+
+thread_local NormalBackoff normalBackoff;
 thread_local const GlassGeometry* activeGeometry;
 thread_local NormalWrite* activeNormalWrite;
 
@@ -536,13 +621,13 @@ Float4Uniform cubicPolynomial(float p0, float p1, float p2, float p3) {
             p0};
 }
 
-Float4Uniform inwardChordPlane(Point a, Point b, float sat) {
+Float4Uniform inwardChordPlane(Point a, Point b, float flatDistance) {
     const float dx = b.x - a.x;
     const float dy = b.y - a.y;
     const float invLen = 1.0f / std::max(std::hypot(dx, dy), 1e-6f);
     const float nx = -dy * invLen;
     const float ny = dx * invLen;
-    return {nx, ny, a.x * nx + a.y * ny + sat, 0.0f};
+    return {nx, ny, a.x * nx + a.y * ny + flatDistance, 0.0f};
 }
 
 const void* glassNormalEffect() {
@@ -575,7 +660,10 @@ const void* glassNormalEffect() {
 }
 
 bool drawNormalGpu(SkCanvas* canvas, const NormalWrite& request) {
-    if (!gpuPathAvailable || gpuShaderFailed.load(std::memory_order_acquire)) {
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point retryAfter{};
+    if (!gpuPathAvailable || gpuShaderFailed.load(std::memory_order_acquire) ||
+        (retryAfter != Clock::time_point{} && Clock::now() < retryAfter)) {
         return false;
     }
     const void* effect = glassNormalEffect();
@@ -583,26 +671,24 @@ bool drawNormalGpu(SkCanvas* canvas, const NormalWrite& request) {
         return false;
     }
     const auto& g = request.geometry;
-    const Point radius{g.radius, g.radius};
-    const Outline outline{{0, 0, 2 * g.halfWidth, 2 * g.halfHeight},
-                          {radius, radius, radius, radius}};
-    PathData path;
-    if (!buildContinuousPath(outline, path) || path.pointCount != path.points.size()) {
+    std::array<Point, 10> tl;
+    if (!buildTopLeftCorner(g.halfWidth, g.halfHeight, g.radius, tl)) {
         return false;
     }
-    const Point* tl = path.points.data() + 30;
     const float sat = kDepthSaturation * request.edge;
+    // Depth can saturate before the half-pixel coverage ramp has finished.
+    const float flatDistance = std::max(sat, 0.5f);
     const NormalUniforms uniforms{
         {g.halfWidth, g.halfHeight, request.edge, request.power},
-        {tl[9].x, tl[0].y, sat < kSingleCubicGuard * g.radius ? 1.0f : 0.0f, sat},
+        {tl[9].x, tl[0].y, flatDistance < kSingleCubicGuard * g.radius ? 1.0f : 0.0f, sat},
         {tl[3].x, tl[3].y, tl[6].x, tl[6].y},
         cubicPolynomial(tl[0].y, tl[1].y, tl[2].y, tl[3].y),
         cubicPolynomial(tl[6].x, tl[7].x, tl[8].x, tl[9].x),
         cubicPolynomial(tl[3].x, tl[4].x, tl[5].x, tl[6].x),
         cubicPolynomial(tl[3].y, tl[4].y, tl[5].y, tl[6].y),
-        inwardChordPlane(tl[0], tl[3], sat),
-        inwardChordPlane(tl[3], tl[6], sat),
-        inwardChordPlane(tl[6], tl[9], sat),
+        inwardChordPlane(tl[0], tl[3], flatDistance),
+        inwardChordPlane(tl[3], tl[6], flatDistance),
+        inwardChordPlane(tl[6], tl[9], flatDistance),
     };
 
     const HwuiTraceSection trace("HRC MiGlass normal gpu");
@@ -612,9 +698,10 @@ bool drawNormalGpu(SkCanvas* canvas, const NormalWrite& request) {
     }
     ShaderRef shader = makeRuntimeShader(effect, std::move(data), {nullptr, 0}, nullptr);
     if (!shader.shader) {
-        gpuShaderFailed.store(true, std::memory_order_release);
+        retryAfter = Clock::now() + std::chrono::seconds(1);
         return false;
     }
+    retryAfter = {};
     LocalPaint paint;
     paintSetBlendMode(paint.ptr(), kBlendModeSrc);
     paintSetShader(paint.ptr(), std::move(shader));
@@ -647,22 +734,18 @@ struct CornerCurve {
 };
 
 bool flattenCorner(const GlassGeometry& geometry, CornerCurve& result) {
-    const Point radius{geometry.radius, geometry.radius};
-    const Outline outline{{0, 0, 2 * geometry.halfWidth, 2 * geometry.halfHeight},
-                          {radius, radius, radius, radius}};
-    PathData path;
-    if (!buildContinuousPath(outline, path) || path.pointCount != path.points.size()) {
+    std::array<Point, 10> topLeft;
+    if (!buildTopLeftCorner(geometry.halfWidth, geometry.halfHeight, geometry.radius, topLeft)) {
         return false;
     }
 
-    const Point* topLeft = path.points.data() + 30;
     result.leftTangent = topLeft[0].y;
     result.topTangent = topLeft[9].x;
     Point last = topLeft[0];
     size_t index = 0;
     for (size_t bezier = 0; bezier < 3; ++bezier) {
         for (int i = 1; i <= kSubdivisions; ++i) {
-            const Point next = evaluateCubic(topLeft + bezier * 3, i / float{kSubdivisions});
+            const Point next = evaluateCubic(topLeft.data() + bezier * 3, i / float{kSubdivisions});
             const Point delta{next.x - last.x, next.y - last.y};
             const float lengthSquared = delta.x * delta.x + delta.y * delta.y;
             if (!(lengthSquared > 0.0f)) {
@@ -787,7 +870,7 @@ void encodeNormalPixels4(const NormalWrite& request, const CornerCurve& curve, f
     const Float4 grid{gridX, gridX + 1, gridX + 2, gridX + 3};
     const Float4 xs = __builtin_elementwise_min(grid, Float4(geometry.halfWidth));
     const float outsideY = std::max(y - curve.leftTangent, 0.0f);
-    const float satSquared = (kDepthSaturation * request.edge) * (kDepthSaturation * request.edge);
+    const float flatDistance = std::max(kDepthSaturation * request.edge, 0.5f);
     std::array<EdgeDistance, 4> straight;
     Float4 closestSquared;
     Int4 active;
@@ -796,7 +879,7 @@ void encodeNormalPixels4(const NormalWrite& request, const CornerCurve& curve, f
         closestSquared[lane] = straight[lane].insideDistance * straight[lane].insideDistance;
         const float outsideX = std::max(xs[lane] - curve.topTangent, 0.0f);
         active[lane] = -(outsideX * outsideX + outsideY * outsideY <
-                         std::min(closestSquared[lane], satSquared));
+                         std::min(closestSquared[lane], flatDistance * flatDistance));
     }
 
     Int4 closestIndex = Int4(-1);
@@ -888,8 +971,8 @@ void rasterNormalPixels(const NormalWrite& request, const CornerCurve& curve,
     const int width = uniqueSampleCount(geometry.halfWidth, size);
     const int height = uniqueSampleCount(geometry.halfHeight, size);
     const int tileSize = request.edge >= 15.0f && request.edge < 32.0f ? 4 : 8;
-    const float sat = kDepthSaturation * request.edge;
-    const float satSquared = sat * sat;
+    const float flatDistance = std::max(kDepthSaturation * request.edge, 0.5f);
+    const float flatSquared = flatDistance * flatDistance;
     constexpr NormalPixel flat{0.5f, 0.5f, 1.0f, 1.0f};
     std::array<NormalPixel, kTextureLimit> topPixels;
     std::array<NormalPixel, kTextureLimit> leftPixels;
@@ -917,14 +1000,14 @@ void rasterNormalPixels(const NormalWrite& request, const CornerCurve& curve,
             const float rightOfCurve = std::max(minX - curve.topTangent, 0.0f);
             const float outsideSquared = rightOfCurve * rightOfCurve + belowCurve * belowCurve;
             if (minX >= curve.topTangent && (maxY < curve.leftTangent || minX >= maxY) &&
-                outsideSquared >= std::min(maxY * maxY, satSquared)) {
+                outsideSquared >= std::min(maxY * maxY, flatSquared)) {
                 for (int row = y; row < endY; ++row) {
                     std::fill(pixels + size * row + x, pixels + size * row + endX, topPixels[row]);
                 }
                 continue;
             }
             if (minY >= curve.leftTangent && (maxX < curve.topTangent || minY > maxX) &&
-                outsideSquared >= std::min(maxX * maxX, satSquared)) {
+                outsideSquared >= std::min(maxX * maxX, flatSquared)) {
                 for (int row = y; row < endY; ++row) {
                     std::copy(leftPixels.data() + x, leftPixels.data() + endX, pixels + size * row + x);
                 }
@@ -949,7 +1032,7 @@ void rasterNormalPixels(const NormalWrite& request, const CornerCurve& curve,
                              segment.delta.y * (centerX - segment.start.x) >= 0.0f;
                 }
             }
-            const float flatThreshold = std::max(0.5f, sat) + halfDiagonal;
+            const float flatThreshold = flatDistance + halfDiagonal;
             if (inside && closest >= flatThreshold * flatThreshold) {
                 for (int row = y; row < endY; ++row) {
                     std::fill(pixels + size * row + x, pixels + size * row + endX, flat);
@@ -985,13 +1068,14 @@ void rasterNormalPixels(const NormalWrite& request, const CornerCurve& curve,
     }
 }
 
-bool uploadNormalPixels(SkCanvas* canvas, const NormalWrite& request) {
+bool uploadNormalPixels(SkCanvas* canvas, NormalWrite& request) {
     const ImageInfo info = imageInfo(canvas);
     const int size = request.key.radius + 3;
     if (info.width != size || info.height != size || info.colorType != kGlassColorType) {
         return false;
     }
     if (drawNormalGpu(canvas, request)) {
+        request.usedGpu = true;
         return true;
     }
     CornerCurve curve;
@@ -1029,14 +1113,17 @@ void tuneNormalCacheIfVerified(void* cache) {
 }
 
 void replaceDrawNormal(void* self, SkCanvas* canvas, const NormalKey* key) {
-    if (!canvas) {
-        return;
-    }
     auto* request = activeNormalWrite;
     if (request && *key == request->key) {
         const HwuiTraceSection trace("HRC MiGlass normal upload");
-        request->failed = !uploadNormalPixels(canvas, *request);
-        if (!request->failed) {
+        request->failed = request->failed || !canvas || !uploadNormalPixels(canvas, *request);
+        if (request->failed) {
+            // Invalidate before returning to the OEM cache: it may publish an
+            // image even when its void draw callback failed to write pixels.
+            unsigned generation = static_cast<unsigned>(key->powerHundredths) / kGenerationStride;
+            const unsigned next = generation + 1;
+            normalGeneration(*key).compare_exchange_strong(generation, next, std::memory_order_acq_rel);
+        } else {
             const auto reports = uploadReports.load(std::memory_order_relaxed);
             if (reports < 3 && hwuiDiagnosticsEnabled() &&
                 uploadReports.fetch_add(1, std::memory_order_relaxed) < 3) {
@@ -1044,28 +1131,42 @@ void replaceDrawNormal(void* self, SkCanvas* canvas, const NormalKey* key) {
                                     "Rendered MiGlass normals %.1fx%.1f r=%.2f map=%d gpu=%d",
                                     2 * request->geometry.halfWidth, 2 * request->geometry.halfHeight,
                                     request->geometry.radius, request->key.radius + 3,
-                                    gpuPathAvailable && !gpuShaderFailed.load(std::memory_order_relaxed));
+                                    request->usedGpu);
             }
         }
         return;
     }
-    reinterpret_cast<DrawNormal>(originalDrawNormal)(self, canvas, key);
+    if (canvas) {
+        reinterpret_cast<DrawNormal>(originalDrawNormal)(self, canvas, key);
+    }
 }
 
 ImageRef replaceFindNormalImage(void* self, void* context, const NormalKey* key) {
     const auto original = reinterpret_cast<FindNormalImage>(originalFindNormalImage);
     NormalWrite request;
-    if (activeGeometry && context && !normalUploadFailed.load(std::memory_order_acquire) &&
-        makeNormalWrite(*activeGeometry, *key, request)) {
+    if (activeGeometry && context && makeNormalWrite(*activeGeometry, *key, request)) {
+        const auto geometryKey = request.key;
+        if (normalBackoff.blocks(context, geometryKey)) {
+            return original(self, context, key);
+        }
+        auto& generationSlot = normalGeneration(request.key);
+        const unsigned generation = generationSlot.load(std::memory_order_acquire);
+        if (generation > kMaxGeneration) {
+            return original(self, context, key);
+        }
+        request.key.powerHundredths += static_cast<int>(generation) * kGenerationStride;
         tuneNormalCacheIfVerified(self);
         const HwuiTraceSection trace("HRC MiGlass normal lookup");
         auto* previous = std::exchange(activeNormalWrite, &request);
         ImageRef result = original(self, context, &request.key);
         activeNormalWrite = previous;
         if (request.failed) {
-            normalUploadFailed.store(true, std::memory_order_release);
-            __android_log_write(ANDROID_LOG_WARN, kLogTag, "MiGlass normal upload unavailable");
-        } else if (result.image) {
+            normalBackoff.failed(context, geometryKey, NormalBackoff::Clock::now());
+            if (generation == 0) {
+                __android_log_write(ANDROID_LOG_WARN, kLogTag, "MiGlass normal upload failed; retrying later");
+            }
+        } else if (result.image && generation == generationSlot.load(std::memory_order_acquire)) {
+            normalBackoff.succeeded(context, geometryKey);
             return result;
         }
     }

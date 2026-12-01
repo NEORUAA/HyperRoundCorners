@@ -125,6 +125,8 @@ bool smoothCornersEnabled(const void* smoothCorner) {
 }
 
 SkPath makeSkPath(const hyperround::PathData& data, bool isVolatile) {
+    const hyperround::HwuiTraceSection trace(isVolatile ? "HRC Volatile path creation"
+                                                        : "HRC Retained path creation");
     return rawPath({data.points.data(), data.pointCount}, {data.verbs.data(), data.verbCount},
                    {nullptr, 0}, 0, isVolatile);
 }
@@ -177,6 +179,8 @@ struct PathCache {
         if (++diagnosticLookups == 4096) {
             __android_log_print(ANDROID_LOG_DEBUG, kLogTag, "Reused %zu/%zu continuous paths",
                                 diagnosticHits, diagnosticLookups);
+            diagnosticHits = 0;
+            diagnosticLookups = 0;
         }
     }
 };
@@ -188,6 +192,7 @@ PathCache& threadPathCache() {
 
 template<typename Draw>
 bool withContinuousPath(const Outline& outline, Draw draw) {
+    const hyperround::HwuiTraceSection trace("HRC Continuous path");
     auto& cache = threadPathCache();
     const uint64_t hash = hashOutline(outline);
     const size_t setIndex = static_cast<size_t>(hash) & (PathCache::kSets - 1);
@@ -204,8 +209,11 @@ bool withContinuousPath(const Outline& outline, Draw draw) {
     }
 
     hyperround::PathData data;
-    if (!hyperround::buildContinuousPath(outline, data)) {
-        return false;
+    {
+        const hyperround::HwuiTraceSection geometryTrace("HRC Path geometry");
+        if (!hyperround::buildContinuousPath(outline, data)) {
+            return false;
+        }
     }
     cache.report(false);
 

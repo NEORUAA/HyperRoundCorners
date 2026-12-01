@@ -40,6 +40,7 @@ struct HwuiProfile {
 };
 
 HwuiProfile resolveHwuiProfile(std::string_view cachedProfile = {});
+bool isReferenceBloomShader(std::string_view shader);
 std::string buildHwuiProfileCache(const char* libraryPath);
 bool hwuiCacheMatchesFile(const char* libraryPath, std::string_view cachedProfile);
 

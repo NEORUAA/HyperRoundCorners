@@ -56,9 +56,10 @@ double solveDepressedQuarticSingle(double p, double q, double r) {
 class CornerBuilder {
 public:
     CornerBuilder()
-        : mCache{build(0.0, 0.0), build(0.0, 1.0), build(1.0, 0.0), build(1.0, 1.0)} {}
+        : mEndpointHalves{buildHalf(0.0), buildHalf(1.0)},
+          mCache{build(0.0, 0.0), build(0.0, 1.0), build(1.0, 0.0), build(1.0, 1.0)} {}
 
-    Corner get(double horizontal, double vertical) const {
+    const Corner& get(double horizontal, double vertical) const {
         if ((horizontal == 0.0 || horizontal == 1.0) && (vertical == 0.0 || vertical == 1.0)) {
             const auto index = static_cast<std::size_t>(horizontal) * 2
                 + static_cast<std::size_t>(vertical);
@@ -82,13 +83,12 @@ public:
                 return entry.corner;
             }
         }
-        const Corner built = build(horizontal, vertical);
         auto victim = std::min_element(dynamic.entries.begin(), dynamic.entries.end(),
                                        [](const auto& a, const auto& b) {
                                            return a.lastUse < b.lastUse;
                                        });
-        *victim = {horizontal, vertical, ++dynamic.clock, built};
-        return built;
+        *victim = {horizontal, vertical, ++dynamic.clock, build(horizontal, vertical)};
+        return victim->corner;
     }
 
 private:
@@ -113,10 +113,17 @@ private:
         return {curvature, -extension, x1, x2, end};
     }
 
+    Half half(double fraction) const {
+        if (fraction == 0.0 || fraction == 1.0) {
+            return mEndpointHalves[static_cast<std::size_t>(fraction)];
+        }
+        return buildHalf(fraction);
+    }
+
     Corner build(double horizontal, double vertical) const {
-        const Half start = buildHalf(horizontal);
+        const Half start = half(horizontal);
         const bool symmetric = horizontal == vertical;
-        const Half finish = symmetric ? start : buildHalf(vertical);
+        const Half finish = symmetric ? start : half(vertical);
         const DoublePoint p3 = start.end;
         const DoublePoint p6{1.0 - finish.end.y, 1.0 - finish.end.x};
 
@@ -171,34 +178,59 @@ private:
     const double mK2 = 9.0 * (9.0 * (-4.0 + 3.0 * kSqrt2 + (-6.0 + 4.0 * kSqrt2) * mCos) * mCot
                              + (-6.0 + 4.0 * kSqrt2) * mSin);
     const double mK3 = 27.0 * (10.0 - 7.0 * kSqrt2) * mCot;
+    const std::array<Half, 2> mEndpointHalves;
     const std::array<Corner, 4> mCache;
 };
 
-void appendCorner(PathData& path, Point edge, DoublePoint radius, const Corner& corner,
-                  bool right, bool bottom, bool reverse) {
-    path.verbs[path.verbCount++] = path.pointCount == 0 ? kMove : kLine;
-    if (radius.x == 0.0 || radius.y == 0.0) {
-        path.points[path.pointCount++] = edge;
-        return;
-    }
+const Corner& cornerFor(DoublePoint halfSize, DoublePoint radius) {
+    static const CornerBuilder builder;
+    const double horizontal = std::clamp((halfSize.x - radius.x) / radius.x, 0.0, 1.0);
+    const double vertical = std::clamp((halfSize.y - radius.y) / radius.y, 0.0, 1.0);
+    return builder.get(horizontal, vertical);
+}
 
+void writeCorner(Point* output, Point edge, DoublePoint radius, const Corner& corner,
+                 bool right, bool bottom, bool reverse) {
     const double scaleX = right ? radius.x : -radius.x;
     const double scaleY = bottom ? -radius.y : radius.y;
     const double x = edge.x - scaleX;
     const double y = edge.y;
     for (std::size_t i = 0; i < corner.size(); ++i) {
-        if (i == 1 || i == 4 || i == 7) {
-            path.verbs[path.verbCount++] = kCubic;
-        }
         const DoublePoint point = corner[reverse ? corner.size() - 1 - i : i];
-        path.points[path.pointCount++] = {
+        output[i] = {
             static_cast<float>(x + point.x * scaleX),
             static_cast<float>(y + point.y * scaleY),
         };
     }
 }
 
+void writeUniformPath(const Rect& bounds, DoublePoint radius, const Corner& corner, PathData& path) {
+    path.verbs = {kMove, kCubic, kCubic, kCubic, kLine, kCubic, kCubic, kCubic,
+                  kLine, kCubic, kCubic, kCubic, kLine, kCubic, kCubic, kCubic, kClose};
+    path.verbCount = 17;
+    path.pointCount = 4 * corner.size();
+    auto* out = path.points.data();
+    writeCorner(out, {bounds.right, bounds.top}, radius, corner, true, false, false);
+    writeCorner(out + 10, {bounds.right, bounds.bottom}, radius, corner, true, true, true);
+    writeCorner(out + 20, {bounds.left, bounds.bottom}, radius, corner, false, true, false);
+    writeCorner(out + 30, {bounds.left, bounds.top}, radius, corner, false, false, true);
+}
+
 } // namespace
+
+bool buildTopLeftCorner(float halfWidth, float halfHeight, float radius, std::array<Point, 10>& points) {
+    if (!std::isfinite(halfWidth) || !std::isfinite(halfHeight) || !std::isfinite(radius)) {
+        return false;
+    }
+    const double clamped = std::min({halfWidth, halfHeight, radius});
+    if (clamped <= 0.0 || (clamped == halfWidth && clamped == halfHeight)) {
+        return false;
+    }
+    const DoublePoint radii{clamped, clamped};
+    writeCorner(points.data(), {0, 0}, radii, cornerFor({halfWidth, halfHeight}, radii),
+                false, false, true);
+    return true;
+}
 
 bool buildContinuousPath(const Outline& outline, PathData& path) {
     path.pointCount = 0;
@@ -211,6 +243,19 @@ bool buildContinuousPath(const Outline& outline, PathData& path) {
     if (!std::isfinite(halfSize.x) || !std::isfinite(halfSize.y)
         || halfSize.x <= 0.0 || halfSize.y <= 0.0) {
         return false;
+    }
+
+    const auto first = outline.radii.front();
+    if (first.x == first.y && std::all_of(outline.radii.begin() + 1, outline.radii.end(),
+            [first](Point p) { return p.x == first.x && p.y == first.y; })) {
+        const double clamped = std::min({static_cast<double>(first.x), halfSize.x, halfSize.y});
+        if (!std::isfinite(first.x) || clamped <= 0.0 ||
+            (clamped == halfSize.x && clamped == halfSize.y)) {
+            return false;
+        }
+        const DoublePoint radius{clamped, clamped};
+        writeUniformPath(bounds, radius, cornerFor(halfSize, radius), path);
+        return true;
     }
 
     std::array<DoublePoint, 4> radii{};
@@ -245,22 +290,28 @@ bool buildContinuousPath(const Outline& outline, PathData& path) {
         return false;
     }
 
-    static const CornerBuilder builder;
     constexpr std::array<std::size_t, 4> clockwiseFromTopRight{1, 2, 3, 0};
     DoublePoint lastRadius{};
-    Corner corner{};
+    const Corner* corner = nullptr;
     for (std::size_t i : clockwiseFromTopRight) {
         const DoublePoint radius = radii[i];
-        if (radius.x > 0.0 && (radius.x != lastRadius.x || radius.y != lastRadius.y)) {
-            const double horizontal = std::clamp((halfSize.x - radius.x) / radius.x, 0.0, 1.0);
-            const double vertical = std::clamp((halfSize.y - radius.y) / radius.y, 0.0, 1.0);
-            corner = builder.get(horizontal, vertical);
-            lastRadius = radius;
-        }
         const bool right = i == 1 || i == 2;
         const bool bottom = i == 2 || i == 3;
         const Point edge{right ? bounds.right : bounds.left, bottom ? bounds.bottom : bounds.top};
-        appendCorner(path, edge, radius, corner, right, bottom, i == 0 || i == 2);
+        path.verbs[path.verbCount++] = path.pointCount == 0 ? kMove : kLine;
+        if (radius.x == 0.0 || radius.y == 0.0) {
+            path.points[path.pointCount++] = edge;
+            continue;
+        }
+        if (radius.x != lastRadius.x || radius.y != lastRadius.y) {
+            corner = &cornerFor(halfSize, radius);
+            lastRadius = radius;
+        }
+        std::fill_n(path.verbs.data() + path.verbCount, 3, kCubic);
+        path.verbCount += 3;
+        writeCorner(path.points.data() + path.pointCount, edge, radius, *corner,
+                    right, bottom, i == 0 || i == 2);
+        path.pointCount += corner->size();
     }
     path.verbs[path.verbCount++] = kClose;
     return true;

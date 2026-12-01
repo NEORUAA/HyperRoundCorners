@@ -18,7 +18,7 @@ HyperOS 原生 HWUI 平滑圆角与平滑胶囊模块（Zygisk / Zygisk Next）�
 
 ## 实现与性能优化
 
-模块采用 **Zygisk API v4 + Zygisk Next HyOS Runtime API** 架构，通过 `zn_modules.txt` 挂载 `/system_ext/bin/hyos_spawner` 覆盖小米原生应用进程，并通过 `skip_mount` 保持 `/system` 零修改。所有 Hook 均在应用进程内完成，禁用或卸载模块并重启即可完全恢复。
+模块采用 **Zygisk API v4 + Zygisk Next HyOS Runtime API** 架构，通过 `zn_modules.txt` 注册 HyOS 子进程回调，在命中的进程中处理由 HWUI 绘制的内容，并通过 `skip_mount` 保持 `/system` 零修改。桌面和部分原生应用使用独立的 Flutter/Impeller 渲染界面，这些界面沿用引擎自身的圆角。所有绘制改动均在应用进程内完成，禁用或卸载模块并重启即可恢复。
 
 针对 120Hz 高刷交互（如控制中心下拉、音量条缩放、全局动画），模块在**零画质妥协**前提下做了以下核心优化：
 

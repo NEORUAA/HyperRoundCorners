@@ -33,4 +33,7 @@ struct PathData {
 // Rectangles, full ovals and invalid outlines are left to the caller's native path.
 bool buildContinuousPath(const Outline& outline, PathData& path);
 
+// The same clockwise top-left contour used by a uniform path with an origin of (0, 0).
+bool buildTopLeftCorner(float halfWidth, float halfHeight, float radius, std::array<Point, 10>& points);
+
 } // namespace hyperround

@@ -864,7 +864,7 @@ std::string_view shaderAt(Segment segment, uintptr_t address, size_t expectedSiz
     // Fast path for the exact stock OS4 shader hash.
     if ((expectedSize == 0 || expectedSize == kBloomShaderSize) &&
         remaining > kBloomShaderSize && bytes[kBloomShaderSize] == 0 &&
-        fnv1a(bytes, kBloomShaderSize) == kBloomShaderHash) {
+        isReferenceBloomShader({reinterpret_cast<const char*>(bytes), kBloomShaderSize})) {
         return {reinterpret_cast<const char*>(bytes), kBloomShaderSize};
     }
 #endif
@@ -1297,6 +1297,10 @@ int findHwui(dl_phdr_info* image, size_t, void* data) {
 } // namespace
 
 #ifndef HRC_OFFLINE_CACHE_ONLY
+bool isReferenceBloomShader(std::string_view shader) {
+    return shader.size() == kBloomShaderSize && fnv1a(shader.data(), shader.size()) == kBloomShaderHash;
+}
+
 HwuiProfile resolveHwuiProfile(std::string_view cachedProfile) {
     ResolveRequest request{cachedProfile, {}};
     dl_iterate_phdr(findHwui, &request);
